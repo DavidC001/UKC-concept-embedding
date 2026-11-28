@@ -14,7 +14,7 @@ class KGDataset(object):
         """Creates KG dataset object for data loading.
 
         Args:
-             data_path: Path to directory containing train/valid/test pickle files produced by process.py
+             data_path: Path to directory containing train/valid/test pickle files produced by data_build/build_ukc.py
              debug: boolean indicating whether to use debug mode or not
              if true, the dataset will only contain 1000 examples for debugging.
         """
@@ -28,7 +28,7 @@ class KGDataset(object):
         filters_file = open(os.path.join(self.data_path, "to_skip.pickle"), "rb")
         self.to_skip = pkl.load(filters_file)
         filters_file.close()
-        # relations whose reciprocal reuses the same id (data_build/canonicalize_relations.py)
+        # relations whose reciprocal reuses the same id (data_build/graph_utils/canonicalize_relations.py)
         sym_file = os.path.join(self.data_path, "symmetric.pickle")
         self.symmetric = sorted(pkl.load(open(sym_file, "rb"))) if os.path.exists(sym_file) else []
         max_axis = np.max(self.data["train"], axis=0)

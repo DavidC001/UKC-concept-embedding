@@ -23,9 +23,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser.add_argument("--relgeo_families", default=None, type=str, help="RelGeoE: overrides of the relation->family table, e.g. '22:offset,101:near' (families: hier, offset, affine, reflect, attr, near)")
     parser.add_argument("--relgeo_affine_rank", default=8, type=int, help="RelGeoE: rank of the relation-specific part of the affine maps")
-    parser.add_argument("--relgeo_affine", default="lowrank", choices=["lowrank", "tucker"], help="RelGeoE: linear part of the affine family, s*I + U V^T (lowrank) or s*I + TuckER core x relation vector (tucker)")
-    parser.add_argument("--relgeo_tucker_dim", default=32, type=int, help="RelGeoE: relation-vector size d_r of the TuckER core (d x d_r x d)")
     parser.add_argument("--relgeo_attr_rank", default=8, type=int, help="RelGeoE: dimension of the attribute subspace (ANTONYM reflection, VALUE_OF sphere)")
+    parser.add_argument("--relgeo_hier_delta", default="parent", choices=["none", "relation", "parent"], help="RelGeoE: target radius delta of the IS_A perpendicular term, b*(perp-delta)^2: none (delta=0, old score), relation (one per relation) or parent (per relation + one free scalar per parent entity)")
+    parser.add_argument("--relgeo_hier_delta_init", default=1.0, type=float, help="RelGeoE: initial delta (positive IS_A pairs sit at perp ~1-2.5 in trained models)")
+    parser.add_argument("--relgeo_hier_ratio_min", default=0.05, type=float, help="RelGeoE: R_MIN > 0 ties the IS_A perpendicular weight to the parallel one, b = a*(R_MIN + (1-R_MIN)*sigmoid(rho)), so b/a in (R_MIN, 1) and a is the only free scale; 0 keeps a and b both free")
     parser.add_argument("--relgeo_attr_separate", action="store_true", help="RelGeoE: one attribute subspace per relation instead of one shared by ANTONYM and VALUE_OF")
 
     # === TRAINING & REGULARIZATION ===
