@@ -4,30 +4,68 @@ import csv
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
 
-import networkx as nx
+import torch
+
+from mapping.geodesic import PATHS, run_geodesic_analysis
+from mapping.utils.config import PipelineConfig
+
+
+def _unit(arr: np.ndarray) -> np.ndarray:
+    return arr / np.maximum(np.linalg.norm(arr, axis=1, keepdims=True), 1e-12)
+
+
+def cosine_and_mse(mapped: np.ndarray, targets: np.ndarray) -> tuple[float, float]:
+    """Mean cosine of each mapped vector with its own target, and mean squared error per component of the
+    raw vectors."""
+    cosine = (_unit(mapped) * _unit(targets)).sum(axis=1).mean()
+    mse = ((mapped - targets) ** 2).mean()
+    return float(cosine), float(mse)
+
+
+def hits_at_k(
+    concept_ids: np.ndarray, top_idx: np.ndarray, idx_to_entity: dict[int, str], ks: tuple[int, ...] = (1, 10)
+) -> dict[str, float]:
+    """Share of concepts found among their own k nearest neighbours, for every k up to the retrieved depth."""
+    found = np.array([[idx_to_entity[int(j)] == str(c) for j in row] for c, row in zip(concept_ids, top_idx)])
+    return {f"hits@{k}": float(found[:, :k].any(axis=1).mean()) for k in ks if k <= top_idx.shape[1]}
+
+
+def _resolve_label(raw_id: str, id_to_label: dict[str, str] | None) -> str:
+    label = (id_to_label or {}).get(str(raw_id))
+    if label is None or not str(label).strip():
+        return str(raw_id)
+    return str(label)
 
 
 def topk_neighbors(
-    mapped_norm: np.ndarray,
-    rote_norm: np.ndarray,
+    mapped: np.ndarray,
+    targets: np.ndarray,
     top_k: int,
+    score: str = "dot",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute top-k nearest neighbors based on cosine similarity, processing in chunks for memory efficiency."""
+    """Top-k neighbours of the raw mapped vectors among the raw KGE vectors, in chunks: score="dot" ranks
+    by inner product, score="cosine" normalises both sides first."""
     if top_k <= 0:
         raise ValueError("top_k must be > 0")
-    
-    k = min(top_k, rote_norm.shape[0])
-    
-    sim_matrix = mapped_norm @ rote_norm.T
-    
-    out_idx = np.zeros((mapped_norm.shape[0], k), dtype=np.int32)
-    out_scores = np.zeros((mapped_norm.shape[0], k), dtype=np.float32)
-    
-    for start in range(0, sim_matrix.shape[0], 1000):
-        end = min(start + 1000, sim_matrix.shape[0])
-        batch_sim = sim_matrix[start:end]
+    if score not in ("dot", "cosine"):
+        raise ValueError(f"unknown score {score!r}")
+
+    k = min(top_k, targets.shape[0])
+
+    mapped_q = mapped.astype(np.float32, copy=False)
+    if score == "cosine":
+        mapped_q = _unit(mapped_q)
+        targets = _unit(targets.astype(np.float32, copy=False))
+    targets_t = np.ascontiguousarray(targets.T, dtype=np.float32)
+
+    out_idx = np.zeros((mapped_q.shape[0], k), dtype=np.int32)
+    out_scores = np.zeros((mapped_q.shape[0], k), dtype=np.float32)
+
+    # never materialize the full (n_mapped x n_rote) similarity matrix
+    for start in range(0, mapped_q.shape[0], 1000):
+        end = min(start + 1000, mapped_q.shape[0])
+        batch_sim = mapped_q[start:end] @ targets_t
         batch_idx = np.argpartition(batch_sim, -k, axis=1)[:, -k:]
         batch_scores = np.take_along_axis(batch_sim, batch_idx, axis=1)
         
@@ -36,15 +74,6 @@ def topk_neighbors(
         out_scores[start:end] = np.take_along_axis(batch_scores, sorted_idx, axis=1)
     
     return out_idx, out_scores
-
-
-def _resolve_label(raw_id: str, id_to_label: dict[str, str] | None) -> str:
-    if id_to_label is None:
-        return str(raw_id)
-    label = id_to_label.get(str(raw_id))
-    if label is None or not str(label).strip():
-        return str(raw_id)
-    return str(label)
 
 
 def save_topk_report(
@@ -66,7 +95,7 @@ def save_topk_report(
             "rote_index",
             "rote_entity",
             "rote_entity_label",
-            "cosine",
+            "score",
         ])
         for i, concept_id in enumerate(concept_ids):
             concept_id_str = str(concept_id)
@@ -88,148 +117,81 @@ def save_topk_report(
                 )
 
 
-def run_geodesic_analysis(
-    concept_ids: np.ndarray,
-    top1_indices: np.ndarray,
-    idx_to_entity: dict[int, str],
-    concept_id_to_label: dict[str, str] | None,
-    entity_id_to_label: dict[str, str] | None,
-    concept_relations_csv: Path,
-    output_dir: Path,
-    seed: int,
-) -> None:
+def _map_in_batches(
+    model: torch.nn.Module,
+    gloss_emb: torch.Tensor,
+    device: torch.device,
+    batch_size: int,
+) -> np.ndarray:
+    if batch_size <= 0:
+        raise ValueError("mapping inference batch size must be > 0")
 
-    if not concept_relations_csv.exists():
-        print(f"Skipping geodesic analysis: relation file not found at {concept_relations_csv}")
-        return
+    mapped_chunks: list[np.ndarray] = []
+    model.eval()
+    with torch.no_grad():
+        for start in range(0, gloss_emb.shape[0], batch_size):
+            end = min(start + batch_size, gloss_emb.shape[0])
+            batch = gloss_emb[start:end].to(device)
+            mapped_chunks.append(model(batch).cpu().numpy())
+    return np.concatenate(mapped_chunks, axis=0).astype(np.float32, copy=False)
 
-    rels = pd.read_csv(concept_relations_csv)
+
+def compute_metrics(
+        split: torch.utils.data.Subset, split_name: str, 
+        model: torch.nn.Module, device: torch.device,
+        aligned_ids: np.ndarray, X: np.ndarray, rote_emb: np.ndarray,
+        idx_to_entity: dict[int, str], id_to_label: dict[str, str] | None, entity_id_to_label: dict[str, str] | None,
+        cfg: PipelineConfig
+    ) -> dict:
+    """Compute metrics for a given split using the trained mapper model: cosine and MSE against the KGE
+    targets, hits@k of the top-k neighbours and geodesic distances."""
+    indices = np.asarray(split.indices, dtype=np.int64)
+    ids = aligned_ids[indices]
+    gloss_emb = torch.from_numpy(X[indices])
+    targets = split.dataset.tensors[1][indices].numpy()
     
-    # filter only relation_type 20
-    rels = rels[rels["relation_type"] == 20]
+    mapped = _map_in_batches(
+        model=model,
+        gloss_emb=gloss_emb,
+        device=device,
+        batch_size=cfg.training.mapper_batch_size,
+    )
+    cosine, mse = cosine_and_mse(mapped, targets)
+    print(f"{split_name.capitalize()} cosine: {cosine:.6f}")
+    print(f"{split_name.capitalize()} MSE: {mse:.6e}")
+
+    np.savez_compressed(
+        cfg.output_dir / f"mapped_embeddings_{split_name}.npz",
+        concept_ids=ids,
+        mapped_embeddings=mapped,  # raw mapper outputs; normalise downstream for cosine
+    )
+    top_idx, top_scores = topk_neighbors(mapped=mapped, targets=rote_emb, top_k=cfg.training.top_k, score=cfg.model.score)
+    save_topk_report(
+        out_path=cfg.output_dir / f"topk_neighbors_{split_name}.csv",
+        concept_ids=ids,
+        top_idx=top_idx,
+        top_scores=top_scores,
+        idx_to_entity=idx_to_entity,
+        concept_id_to_label=id_to_label,
+        entity_id_to_label=entity_id_to_label,
+    )
+    print(f"Saved top-k report: {cfg.output_dir / f'topk_neighbors_{split_name}.csv'}")
+    metrics = {"cosine": cosine, "mse": mse, **hits_at_k(ids, top_idx, idx_to_entity)}
     
-    # remove syntetic roots 114316 114317 and 114318 as they create shortcuts in the graph 
-    # that distort geodesic distance analysis
-    # rels = rels[~rels["src_con_id"].isin([114316, 114317, 114318])]
-    # rels = rels[~rels["trg_con_id"].isin([114316, 114317, 114318])]
-    
-    src_col = rels["src_con_id"]
-    trg_col = rels["trg_con_id"]
-    graph = nx.Graph()
-    graph.add_edges_from(zip(src_col.astype(str), trg_col.astype(str)))
-
-    np.random.seed(seed)
-    n = len(concept_ids)
-    if n == 0:
-        print("Skipping geodesic analysis: no aligned concept ids")
-        return
-
-    distances: list[int] = []
-    random_distances: list[int] = []
-    entity_values = np.array(list(idx_to_entity.values()), dtype=object)
-    if entity_values.size == 0:
-        print("Skipping random baseline geodesic analysis: idx_to_entity is empty")
-
-    distance_rows: list[dict[str, object]] = []
-    random_rows: list[dict[str, object]] = []
-
-    for i in range(n):
-        src = str(concept_ids[i])
-        src_label = _resolve_label(src, concept_id_to_label)
-        pred_idx = int(top1_indices[i])
-        tgt = idx_to_entity.get(pred_idx)
-        tgt_label = _resolve_label(tgt or "", entity_id_to_label) if tgt is not None else ""
-        if tgt is None:
-            continue
-        if src not in graph or tgt not in graph:
-            continue
-        try:
-            d = nx.shortest_path_length(graph, source=src, target=tgt)
-        except nx.NetworkXNoPath:
-            d = -2
-        
-        distances.append(int(d))
-        distance_rows.append(
-            {
-                "concept_id": src,
-                "concept_label": src_label,
-                "mapped_entity": tgt,
-                "mapped_entity_label": tgt_label,
-                "geodesic_distance": int(d),
-            }
+    if cfg.training.run_geodesic:
+        summary = run_geodesic_analysis(
+            concept_ids=ids,
+            top1_indices=top_idx[:, 0],
+            idx_to_entity=idx_to_entity,
+            concept_relations_csv=cfg.data.concept_relations_csv,
+            output_dir=cfg.output_dir / split_name,
+            seed=cfg.random_seed,
+            # every path on test; IS_A only on the much larger train split
+            paths=PATHS if split_name == "test" else [p for p in PATHS if p[0] == "isa"],
         )
-
-        if entity_values.size > 0:
-            rand_tgt = str(entity_values[np.random.randint(0, entity_values.size)])
-            rand_tgt_label = _resolve_label(rand_tgt, entity_id_to_label)
-            if rand_tgt in graph:
-                try:
-                    rd = nx.shortest_path_length(graph, source=src, target=rand_tgt)
-                    random_distances.append(int(rd))
-                    random_rows.append(
-                        {
-                            "concept_id": src,
-                            "concept_label": src_label,
-                            "random_entity": rand_tgt,
-                            "random_entity_label": rand_tgt_label,
-                            "geodesic_distance": int(rd),
-                        }
-                    )
-                except nx.NetworkXNoPath:
-                    rd = -2
-                    random_distances.append(int(rd))
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(distance_rows if distance_rows else {"geodesic_distance": distances}).to_csv(
-        output_dir / "geodesic_distances.csv",
-        index=False,
-    )
-    pd.DataFrame(random_rows if random_rows else {"geodesic_distance": random_distances}).to_csv(
-        output_dir / "geodesic_distances_random.csv",
-        index=False,
-    )
-
-    if not distances:
-        print("No geodesic distances found for sampled pairs")
-        return
-
-    try:
-        import matplotlib.pyplot as plt
-
-        bins = list(range(-2, max(distances) + 2))
-        plt.figure(figsize=(7, 4))
-        plt.hist(distances, bins=bins, color="#2f7f7f", edgecolor="black")
-        plt.title("Geodesic distance between concept and top-1 mapped entity")
-        plt.xlabel("Geodesic distance")
-        plt.ylabel("Count")
-        plt.tight_layout()
-        plt.savefig(output_dir / "geodesic_distance.png", dpi=160)
-        plt.close()
-
-        if random_distances:
-            bins_random = list(range(-2, max(random_distances) + 2))
-            plt.figure(figsize=(7, 4))
-            plt.hist(random_distances, bins=bins_random, color="#ad6a3d", edgecolor="black")
-            plt.title("Geodesic distance for random baseline entity")
-            plt.xlabel("Geodesic distance")
-            plt.ylabel("Count")
-            plt.tight_layout()
-            plt.savefig(output_dir / "geodesic_distance_random.png", dpi=160)
-            plt.close()
-
-            bins_max = max(max(distances), max(random_distances))
-            bins_cmp = list(range(-2, bins_max + 2))
-            plt.figure(figsize=(8, 4.5))
-            plt.hist(distances, bins=bins_cmp, alpha=0.55, color="#2f7f7f", edgecolor="black", label="Mapped top-1")
-            plt.hist(random_distances, bins=bins_cmp, alpha=0.55, color="#ad6a3d", edgecolor="black", label="Random baseline")
-            plt.title("Geodesic distance: mapped top-1 vs random baseline")
-            plt.xlabel("Geodesic distance")
-            plt.ylabel("Count")
-            plt.legend()
-            plt.tight_layout()
-            plt.savefig(output_dir / "geodesic_distance_comparison.png", dpi=160)
-            plt.close()
-        else:
-            print("No random baseline geodesic distances found")
-    except ImportError:
-        print("Skipping geodesic plot: matplotlib is not installed")
+        if summary is not None:  # {path: {target: {statistic: value}}}
+            metrics["geodesic"] = {
+                path: rows.set_index("target").drop(columns="path").to_dict("index")
+                for path, rows in summary.groupby("path", sort=False)
+            }
+    return metrics
