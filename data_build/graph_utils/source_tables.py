@@ -1,129 +1,29 @@
 """
-Normalize UKC concept files by pruning selected hyponym trees and adding POS roots.
+Normalize UKC concept files by pruning concepts disconnected from 'entity' and adding POS roots.
 
-This script:
-1. Prunes subtrees that are reachable via relation_type=20 (hyponym)
-   from a predefined set of root concept IDs listed by the user.
+normalize_sources():
+1. Prunes the concepts not connected to 'entity' through relation_type=20 (hyponym) edges,
+   except verbs, adjectives and adverbs (they get their own synthetic roots).
 2. Removes all relations (any relation_type) touching removed concepts.
 3. Ensures verb/adjective concepts are attached to dedicated synthetic roots;
    adverbs are handled as well when present.
 
-Input files expected:
-- concepts.csv
-- concept_glosses.csv
-- concept_relations.csv
-- concept_pos.csv
+Reads and writes concepts.csv, concept_glosses.csv, concept_relations.csv and concept_pos.csv.
 """
 
 from __future__ import annotations
 
-import argparse
-from collections import defaultdict, deque
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, Set, Tuple
+from typing import Dict, Tuple
 
 import pandas as pd
 
-
-HYPONYM_RELATION_TYPE = 20
-ENTITY_CONCEPT_ID = 1
-
-# IDs listed before 'entity' in the user-provided root list.
-PRUNE_ROOT_IDS_BEFORE_ENTITY: Tuple[int, ...] = (
-    110413,
-    110154,
-    110444,
-    110149,
-    110112,
-    111316,
-    111318,
-    111320,
-    111322,
-    111348,
-    111350,
-    111356,
-    111358,
-    111362,
-    111364,
-    111374,
-    111376,
-    111380,
-    111382,
-    111384,
-    111386,
-    111388,
-    111391,
-    111396,
-    111401,
-    111410,
-    111412,
-    111418,
-    111419,
-    111421,
-    111423,
-    111426,
-    111428,
-    111430,
-    111432,
-    111436,
-    111438,
-    111440,
-    111442,
-    111444,
-    111446,
-    111448,
-    111450,
-    111459,
-    111469,
-    111471,
-    111472,
-    111474,
-    111476,
-    111492,
-    111494,
-    111502,
-    111503,
-    111504,
-    111506,
-    111507,
-    111508,
-    111510,
-    111511,
-    111513,
-    111514,
-    111516,
-    111517,
-    111518,
-    111520,
-    111521,
-    111522,
-    111524,
-    111525,
-    111527,
-    111528,
-    111530,
-    111531,
-    111532,
-    111534,
-    111535,
-    111536,
-    111538,
-    111539,
-    111541,
-    111542,
-    111544,
-    111545,
-    111547,
-    111548,
-    111550,
-    111552,
-    111554,
-    111556,
-    111560,
-    111562,
-    111566,
-    111568,
+from graph_utils.hierarchy import (
+    ENTITY_CONCEPT_ID,
+    HYPONYM_RELATION_TYPE,
+    disconnected_from_entity,
 )
 
 # POS IDs from concept_pos.csv:
@@ -133,30 +33,6 @@ POS_ROOT_SPECS: Tuple[Tuple[int, str, str], ...] = (
     (2, "adjective root", "Words used to describe properties and attributes of things."),
     (4, "adverb root", "Words used to describe the manner, place, time, frequency, certainty, or other circumstances of an action or event."),
 )
-
-
-def build_children_map(relations_df: pd.DataFrame) -> Dict[int, Set[int]]:
-    """Build a mapping from parent concept ID to set of child concept IDs for hyponym relations."""
-    children: Dict[int, Set[int]] = defaultdict(set)
-    hyponym_df = relations_df[relations_df["relation_type"] == HYPONYM_RELATION_TYPE]
-    for row in hyponym_df.itertuples(index=False):
-        children[int(row.src_con_id)].add(int(row.trg_con_id))
-    return children
-
-
-def collect_descendants(children_map: Dict[int, Set[int]], root_ids: Iterable[int]) -> Set[int]:
-    """Collect all descendant concept IDs reachable from the given root IDs using the children map."""
-    removed: Set[int] = set(int(x) for x in root_ids)
-    queue: deque[int] = deque(int(x) for x in root_ids)
-
-    while queue:
-        current = queue.popleft()
-        for child in children_map.get(current, set()):
-            if child not in removed:
-                removed.add(child)
-                queue.append(child)
-
-    return removed
 
 
 def last_used_concept_ids(
@@ -283,19 +159,6 @@ def add_pos_roots(
 
     return concepts_df, glosses_df, relations_df, concept_pos_df, created_roots
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Normalize concept hierarchy files.")
-    parser.add_argument("--concepts", default="dataset/original/concepts.csv", help="Path to concepts.csv")
-    parser.add_argument("--concept-glosses", default="dataset/original/concept_glosses.csv", help="Path to concept_glosses.csv")
-    parser.add_argument("--concept-relations", default="dataset/original/concept_relations.csv", help="Path to concept_relations.csv")
-    parser.add_argument("--concept-pos", default="dataset/original/concept_pos.csv", help="Path to concept_pos.csv")
-    parser.add_argument(
-        "--output-dir",
-        default="dataset",
-        help="Directory where normalized CSV files are written",
-    )
-    return parser.parse_args()
-
 def clean_pos_mapping(concept_pos_df: pd.DataFrame) -> pd.DataFrame:
     """Clean the concept_pos mapping by keeping only the most frequent POS for each concept."""
     concept_pos_df["concept_id"] = concept_pos_df["concept_id"].astype(int)
@@ -307,20 +170,13 @@ def clean_pos_mapping(concept_pos_df: pd.DataFrame) -> pd.DataFrame:
             cleaned_rows.append({"concept_id": concept_id, "pos": most_freq_pos.iloc[0]})
     return pd.DataFrame(cleaned_rows)
 
-def main() -> None:
-    args = parse_args()
 
-    concepts_path = Path(args.concepts)
-    glosses_path = Path(args.concept_glosses)
-    relations_path = Path(args.concept_relations)
-    pos_path = Path(args.concept_pos)
-
-    concepts_df = pd.read_csv(concepts_path)
-    glosses_df = pd.read_csv(glosses_path)
-    relations_df = pd.read_csv(relations_path)
-    concept_pos_df = pd.read_csv(pos_path)
-    
-    concept_pos_df = clean_pos_mapping(concept_pos_df)
+def normalize_sources(raw_dir: Path, out_dir: Path) -> None:
+    """raw_dir/{concepts,concept_glosses,concept_relations,concept_pos}.csv -> the same four files in out_dir."""
+    concepts_df = pd.read_csv(raw_dir / "concepts.csv")
+    glosses_df = pd.read_csv(raw_dir / "concept_glosses.csv")
+    relations_df = pd.read_csv(raw_dir / "concept_relations.csv")
+    concept_pos_df = clean_pos_mapping(pd.read_csv(raw_dir / "concept_pos.csv"))
 
     required_rel_cols = {
         "id",
@@ -336,8 +192,8 @@ def main() -> None:
     if missing_rel:
         raise ValueError(f"concept_relations.csv missing columns: {sorted(missing_rel)}")
 
-    children_map = build_children_map(relations_df)
-    remove_ids = collect_descendants(children_map, PRUNE_ROOT_IDS_BEFORE_ENTITY)
+    pos_of = dict(zip(concept_pos_df["concept_id"], concept_pos_df["pos"]))
+    remove_ids = disconnected_from_entity(relations_df, concepts_df["id"], pos_of)
 
     # Remove concepts and all rows depending on them.
     concepts_df = concepts_df[~concepts_df["id"].astype(int).isin(remove_ids)].copy()
@@ -361,7 +217,6 @@ def main() -> None:
     concept_pos_df = concept_pos_df.sort_values(["concept_id", "pos"]).reset_index(drop=True)
     relations_df = relations_df.sort_values("id").reset_index(drop=True)
 
-    out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_concepts = out_dir / "concepts.csv"
     out_glosses = out_dir / "concept_glosses.csv"
@@ -373,7 +228,7 @@ def main() -> None:
     relations_df.to_csv(out_relations, index=False)
     concept_pos_df.to_csv(out_pos, index=False)
 
-    print(f"Removed concepts (hyponym subtrees from listed roots): {len(remove_ids)}")
+    print(f"Removed concepts (not connected to entity): {len(remove_ids)}")
     print("Created/used POS roots:")
     for label, cid in created_roots.items():
         print(f"  - {label}: {cid}")
@@ -382,7 +237,3 @@ def main() -> None:
     print(f"  - {out_glosses}")
     print(f"  - {out_relations}")
     print(f"  - {out_pos}")
-
-
-if __name__ == "__main__":
-    main()
