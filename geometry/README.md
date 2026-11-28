@@ -1,12 +1,23 @@
 ## Geometry visualizations
 
-This folder contains intrinsic evaluations and diagnostic plots for the concept embeddings learned by RotE. The plots are created by [run.py](run.py) and saved under the output directory configured in the script.
+```bash
+python data_build/build_geom.py --dataset UKC_lex_noroot_canon                   # once per graph
+python geometry/run.py --dataset UKC_lex_noroot_canon --checkpoint <model.pt> --entity_to_id <entity_to_id.pickle>
+```
+
+`--dataset` (a folder of `data/graph`) is required: it selects both the hierarchy and the precomputed category
+sets and vicinity matrix in `data/geometry/<NAME>/` ([data_build/README.md](../data_build/README.md)).
+
+This folder contains intrinsic evaluations and diagnostic plots for the concept embeddings. The plots are created by [run.py](run.py) and saved under the output directory configured in the script.
 
 ### 1. `heatmap_hierarchy_lda.png`
 
 This figure compares three matrices over the same set of hierarchy nodes: the shortest-path proximity in the hierarchy, the cosine similarity of the learned category directions on the original embeddings, and the cosine similarity of the same directions on shuffled embeddings.
 
 The hierarchy matrix is computed from graph distance on the concept graph and converted into a proximity score. The cosine matrices are built by estimating one direction per node and then taking pairwise dot products between the normalized directions. The original embeddings should show stronger block structure than the shuffled baseline if the hierarchy is encoded geometrically.
+
+`heatmap_direct_cosine.png` makes the same comparison with the cosine of the category concepts' own embeddings,
+as trained and with the mean entity vector removed. Only the hierarchy (IS_A) proximity is used.
 
 ### 2. `hier_orthogonality_b.png`
 
@@ -40,4 +51,14 @@ The 3D views are a geometric illustration of how the learned concept directions 
 
 ### Output summary
 
-The script also saves a JSON summary with the averaged metric values used in the figures. That file is intended for quick comparison across runs without reopening the plots.
+`metrics_summary.json` is the only source of geometry numbers for other scripts:
+
+- what it was computed from: `dataset`, `checkpoint`, `hierarchy_relation_type`, `inverse_relation`, `min_category_size`, `seed`;
+- `heatmap`: Spearman correlation between hierarchy proximity and cosine over all category pairs (`rho_isa`: category
+  directions, `rho_isa_shuffled`; `rho_isa_raw` / `rho_isa_centred`: concept embeddings), and `mean_cos_raw`;
+- `orthogonality` (`b`, `e`) and `feature_projection`: the means of the values in the figures.
+
+A run with only some `--experiments` adds its blocks to an existing summary computed from the same inputs.
+
+`panels/{heatmap,featproj,hier2d}.png` hold single panels (cosine of the original embeddings, original feature
+projection, `plant -> animal vs mammal -> bird`) for side-by-side comparisons.

@@ -1,12 +1,13 @@
 """Plot helpers for hierarchy metrics and concept geometry views."""
 
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
 import torch
+from matplotlib.transforms import Bbox
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 import plotting as rplot
@@ -15,35 +16,41 @@ def safe_norm(v: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
     n = v.norm()
     return v / (n + eps)
 
+def save_panel(fig, axes: list, out_path: Path) -> None:
+    """Save some axes of a figure (with their titles, ticks and labels) as an image of their own."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    box = Bbox.union([ax.get_tightbbox(renderer) for ax in axes])
+    fig.savefig(out_path, dpi=250, bbox_inches=box.transformed(fig.dpi_scale_trans.inverted()).padded(0.05))
+
+
 def plot_heatmaps(
     out_path: Path,
-    dist_prox: np.ndarray,
-    cos_original: np.ndarray,
-    cos_shuffled: np.ndarray,
-    title_prefix: str,
+    mats: List[np.ndarray],
+    titles: List[str],
+    panel_path: Optional[Path] = None,
 ) -> None:
-    fig, axs = plt.subplots(1, 3, figsize=(18, 5))
-
-    mats = [dist_prox, cos_original, cos_shuffled]
-    titles = [
-        f"{title_prefix}: shortest-path proximity",
-        f"{title_prefix}: cosine original",
-        f"{title_prefix}: cosine shuffled",
-    ]
+    """Matrices side by side. panel_path also saves the second one (with its colorbar) alone."""
+    fig, axs = plt.subplots(1, len(mats), figsize=(6 * len(mats), 5))
+    colorbars = []
 
     for ax, mat, title in zip(axs, mats, titles):
         if mat.size == 0:
             ax.set_title(title + " (empty)")
             ax.axis("off")
+            colorbars.append(None)
             continue
         im = ax.imshow(mat, aspect="auto", cmap="seismic", vmin=-1.0, vmax=1.0)
         ax.set_title(title)
         ax.set_xticks([])
         ax.set_yticks([])
-        fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+        colorbars.append(fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04))
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=250, bbox_inches="tight")
+    if panel_path is not None and colorbars[1] is not None:
+        save_panel(fig, [axs[1], colorbars[1].ax], panel_path)
     plt.close(fig)
 
 
@@ -88,7 +95,7 @@ def plot_orthogonality_curves(out_path: Path, metrics: Dict[str, Dict[str, List[
     plt.close()
 
 
-def plot_projection_feature_figure(out_path: Path, proj_stats: Dict[str, dict]) -> None:
+def plot_projection_feature_figure(out_path: Path, proj_stats: Dict[str, dict], panel_path: Optional[Path] = None) -> None:
     def draw_panel(ax, data: dict, title: str):
         n = len(data["train_mean"])
         if n == 0:
@@ -122,6 +129,9 @@ def plot_projection_feature_figure(out_path: Path, proj_stats: Dict[str, dict]) 
     fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, -0.03), ncol=3)
     fig.tight_layout()
     fig.savefig(out_path, dpi=250, bbox_inches="tight")
+    if panel_path is not None and proj_stats["original"]["train_mean"]:
+        axs[0].legend(loc="upper right")  # the figure legend is not part of the panel
+        save_panel(fig, [axs[0]], panel_path)
     plt.close(fig)
 
 def run_visual_2d(
@@ -131,7 +141,9 @@ def run_visual_2d(
     idx_sets: Dict[str, List[int]],
     dirs: Dict[int, Dict[str, torch.Tensor]],
     ids: Dict[str, int],
+    panel_path: Optional[Path] = None,
 ) -> None:
+    """panel_path also saves the third plot (plant -> animal vs mammal -> bird) alone."""
     fig, axs = plt.subplots(1, 3, figsize=(24, 7))
 
     animal = ids["animal"]
@@ -248,6 +260,8 @@ def run_visual_2d(
 
     fig.tight_layout()
     fig.savefig(out_path, dpi=250, bbox_inches="tight")
+    if panel_path is not None:
+        save_panel(fig, [axs[2]], panel_path)
     plt.close(fig)
 
 

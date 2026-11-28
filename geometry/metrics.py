@@ -11,6 +11,7 @@ import torch
 
 from tqdm import tqdm
 
+from scipy.stats import spearmanr
 from sklearn.covariance import ledoit_wolf
 
 def safe_norm(v: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
@@ -75,20 +76,20 @@ def cosine_matrix_from_dirs(sorted_nodes: List[int], dirs: Dict[int, Dict[str, t
     return cos
 
 
-def shortest_path_matrix(g: nx.DiGraph, nodes: List[int]) -> np.ndarray:
-    if not nodes:
-        return np.zeros((0, 0), dtype=np.float32)
+def concept_cosine(emb: torch.Tensor) -> np.ndarray:
+    """Cosine between every pair of rows: the concepts' own embeddings, no category directions."""
+    x = torch.nn.functional.normalize(emb.double(), dim=1)
+    return (x @ x.T).float().numpy()
 
-    und = g.to_undirected()
-    ordered_nodes = list(dict.fromkeys(nodes))
-    und_sub = und.subgraph(ordered_nodes).copy()
-    dist = nx.floyd_warshall_numpy(und_sub, nodelist=ordered_nodes)
-    dist = np.asarray(dist, dtype=np.float32)
 
-    prox = np.zeros_like(dist, dtype=np.float32)
-    prox = 1.0 / (1 + dist)
-    # np.fill_diagonal(prox, 1.0)
-    return prox
+def offdiag_values(m: np.ndarray) -> np.ndarray:
+    """The values of a symmetric matrix above its diagonal."""
+    return m[np.triu_indices_from(m, k=1)]
+
+
+def offdiag_spearman(a: np.ndarray, b: np.ndarray) -> float:
+    """Spearman correlation of two symmetric matrices over their off-diagonal pairs."""
+    return float(spearmanr(offdiag_values(a), offdiag_values(b)).statistic)
 
 
 def compute_orthogonality_metrics(

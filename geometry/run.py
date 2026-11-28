@@ -1,20 +1,23 @@
 """Entry point for hierarchy geometry analysis on RoTE embeddings."""
 
 import argparse
+import json
 import os
+import sys
 from pathlib import Path
 
 import numpy as np
 import seaborn as sns
 import torch
-from tqdm import tqdm
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from data_build.geom_utils.hierarchy import build_hierarchy_graph, graph_roots  # noqa: E402
+from data_build.geom_utils.store import load_geometry, relations_csv  # noqa: E402
+from data_build.geom_utils.vicinity import proximity  # noqa: E402
 
 from hierarchy import (
-    build_hierarchy_graph,
-    build_node_sets_for_directions,
     descendant_indices,
     find_child_by_label,
-    graph_roots,
     load_concepts,
 )
 from load_rotre_embeddings import (
@@ -26,10 +29,12 @@ from load_rotre_embeddings import (
 from metrics import (
     compute_orthogonality_metrics,
     compute_projection_feature_stats,
+    concept_cosine,
     cosine_matrix_from_dirs,
     estimate_dirs,
+    offdiag_spearman,
+    offdiag_values,
     save_json,
-    shortest_path_matrix,
 )
 from visualizations import (
     plot_heatmaps,
@@ -43,9 +48,17 @@ from visualizations import (
 sns.set_theme(context="paper", style="white", palette="colorblind", font="DejaVu Sans")
 
 
+def _mean(values: list) -> float | None:
+    return float(np.mean(values)) if values else None
+
+
 def main(args: argparse.Namespace) -> None:
-    os.makedirs(args.output_dir, exist_ok=True)
+    # fails here, before any work, if data_build/build_geom.py has not been run for this graph
+    geom = load_geometry(args.dataset, args.hierarchy_relation_type, args.inverse_relation, args.min_category_size)
+
     out_dir = Path(args.output_dir)
+    panel_dir = out_dir / "panels"
+    summary_path = out_dir / "metrics_summary.json"
     experiments = {
         experiment.strip().lower()
         for experiment in args.experiments.split(",")
@@ -53,6 +66,24 @@ def main(args: argparse.Namespace) -> None:
     }
     run_all = "all" in experiments
     plot_tag = "_inverse" if args.inverse_relation else ""
+
+    # what the numbers were computed from; a run of some experiments only adds to a summary with the same
+    provenance = {
+        "dataset": args.dataset,
+        "checkpoint": str(Path(args.checkpoint).resolve()),
+        "hierarchy_relation_type": args.hierarchy_relation_type,
+        "inverse_relation": bool(args.inverse_relation),
+        "min_category_size": args.min_category_size,
+        "seed": args.seed,
+    }
+    previous = {}
+    if not run_all and summary_path.exists():
+        previous = json.loads(summary_path.read_text())
+        differing = [k for k, v in provenance.items() if previous.get(k) != v]
+        if differing:
+            raise SystemExit(f"ERROR: {summary_path} was computed with a different (or unrecorded) {differing}.\n"
+                             "Run --experiments all, or choose another --output_dir.")
+    os.makedirs(out_dir, exist_ok=True)
 
     print("Loading embeddings and hierarchy...")
     ent2idx = load_entity_to_index(args.entity_to_id)
@@ -64,10 +95,8 @@ def main(args: argparse.Namespace) -> None:
     g_shuffled = g_whitened[perm]
 
     concepts_df = load_concepts(args.concepts_csv)
-    hgraph = build_hierarchy_graph(args.concept_relations_csv, relation_type=args.hierarchy_relation_type, inverse=args.inverse_relation)
+    hgraph = build_hierarchy_graph(relations_csv(args.dataset), relation_type=args.hierarchy_relation_type, inverse=args.inverse_relation)
     roots = graph_roots(hgraph)
-    
-    # breakpoint()
     
     # print number of roots
     print(f"Found {len(roots)} roots in the hierarchy graph.")
@@ -77,28 +106,28 @@ def main(args: argparse.Namespace) -> None:
         label_str = label[0] if len(label) > 0 else "Unknown"
         print(f" - ID: {r}, Label: {label_str}")
 
-    # breakpoint()
-
     # take subtrees of the animal and plant roots for focused analysis and visualization
     animal_root =  args.animal_root_id
     plant_root = args.plant_root_id
 
 
-    node_members = {}
-    roots_iter = tqdm(
-        roots,
-        desc="Building hierarchy node sets",
-        total=len(roots),
-    )
-    for r in roots_iter:
-        node_members.update(build_node_sets_for_directions(hgraph, r, min_size=args.min_category_size))
-
-    print(f"Built node sets for {len(node_members)} nodes in the hierarchy with at least {args.min_category_size} members.")
+    node_members = geom.node_members
+    print(f"Loaded node sets for {len(node_members)} nodes in the hierarchy with at least {args.min_category_size} members.")
 
     dirs_original = estimate_dirs(g_whitened, ent2idx, node_members)
     dirs_shuffled = estimate_dirs(g_shuffled, ent2idx, node_members)
 
     kept_nodes = sorted([n for n in node_members.keys() if n in dirs_original and n in dirs_shuffled])
+
+    summary = {
+        **previous,
+        **provenance,
+        "num_total_nodes_with_members": len(node_members),
+        "num_nodes_with_dirs_original": len(dirs_original),
+        "num_nodes_used_for_metrics": len(kept_nodes),
+        "animal_root": int(animal_root),
+        "plant_root": int(plant_root),
+    }
 
     """
     Compute the heatmap of cosine similarities between category directions, and compare it to the proximity in the hierarchy (shortest path distance).
@@ -106,14 +135,40 @@ def main(args: argparse.Namespace) -> None:
     if run_all or "heatmap" in experiments:
         cos_lda_original = cosine_matrix_from_dirs(kept_nodes, dirs_original, version="lda")
         cos_lda_shuffled = cosine_matrix_from_dirs(kept_nodes, dirs_shuffled, version="lda")
-        dist_prox = shortest_path_matrix(hgraph, kept_nodes)
+        row = {n: i for i, n in enumerate(geom.nodes)}
+        rows = [row[n] for n in kept_nodes]
+        dist_prox = proximity(geom.hops[np.ix_(rows, rows)])
 
         plot_heatmaps(
             out_dir / f"heatmap_hierarchy_lda{plot_tag}.png",
-            dist_prox,
-            cos_lda_original,
-            cos_lda_shuffled,
-            title_prefix="Hierarchy",
+            [dist_prox, cos_lda_original, cos_lda_shuffled],
+            ["Hierarchy: shortest-path proximity", "Hierarchy: cosine original", "Hierarchy: cosine shuffled"],
+            panel_path=panel_dir / f"heatmap{plot_tag}.png",
+        )
+
+        # the same comparison for the category concepts' own embeddings, as trained and mean-centred
+        own = [i for i, n in enumerate(kept_nodes) if str(n) in ent2idx]
+        own_emb = emb.double()[[ent2idx[str(kept_nodes[i])] for i in own]]
+        own_prox = dist_prox[np.ix_(own, own)]
+        cos_raw = concept_cosine(own_emb)
+        cos_centred = concept_cosine(own_emb - emb.double().mean(0, keepdim=True))
+
+        summary["heatmap"] = {
+            "n_categories": len(kept_nodes),
+            "rho_isa": offdiag_spearman(dist_prox, cos_lda_original),
+            "rho_isa_shuffled": offdiag_spearman(dist_prox, cos_lda_shuffled),
+            "rho_isa_raw": offdiag_spearman(own_prox, cos_raw),
+            "rho_isa_centred": offdiag_spearman(own_prox, cos_centred),
+            "mean_cos_raw": float(offdiag_values(cos_raw).mean()),
+        }
+        plot_heatmaps(
+            out_dir / f"heatmap_direct_cosine{plot_tag}.png",
+            [own_prox, cos_raw, cos_centred],
+            [
+                "Hierarchy: shortest-path proximity",
+                f"cosine of embeddings, raw (rho {summary['heatmap']['rho_isa_raw']:.2f})",
+                f"cosine, mean removed (rho {summary['heatmap']['rho_isa_centred']:.2f})",
+            ],
         )
 
 
@@ -142,6 +197,9 @@ def main(args: argparse.Namespace) -> None:
             key="e",
             title=r"cos(l_w - l_parent, l_parent - l_grandparent)",
         )
+        summary["orthogonality"] = {
+            key: {name: _mean(values) for name, values in metrics[key].items()} for key in ("b", "e")
+        }
 
 
     """
@@ -158,7 +216,17 @@ def main(args: argparse.Namespace) -> None:
             train_ratio=args.feature_train_ratio,
             random_sample_size=args.feature_random_sample_size,
         )
-        plot_projection_feature_figure(out_dir / f"feature_projection{plot_tag}.png", proj_stats)
+        plot_projection_feature_figure(
+            out_dir / f"feature_projection{plot_tag}.png", proj_stats, panel_path=panel_dir / f"featproj{plot_tag}.png"
+        )
+        summary["feature_projection"] = {
+            "num_features": len(proj_stats["nodes"]),
+            **{
+                f"{space}_{split}_mean_global": _mean(proj_stats[space][f"{split}_mean"])
+                for space in ("original", "shuffled")
+                for split in ("train", "test", "random")
+            },
+        }
 
 
     """
@@ -184,98 +252,50 @@ def main(args: argparse.Namespace) -> None:
             "reptile": reptile_id,
         }
 
-    missing = [k for k, v in ids.items() if v not in dirs_original]
-    if missing:
-        print(
-            "Missing directional estimates for: " + ", ".join(missing) +
-            ". Try lowering --min_category_size."
-        )
-    else:
-        idx_sets = {
-            "animal": descendant_indices(animal_root, hgraph, ent2idx, max_depth=5),
-            "plant": descendant_indices(plant_root, hgraph, ent2idx, max_depth=5),
-            "mammal": descendant_indices(mammals_id, hgraph, ent2idx, max_depth=5),
-            "bird": descendant_indices(birds_id, hgraph, ent2idx, max_depth=5),
-            "fish": descendant_indices(fish_id, hgraph, ent2idx, max_depth=5),
-            "reptile": descendant_indices(reptile_id, hgraph, ent2idx, max_depth=5),
-        }
+        summary.update(mammal_node=mammals_id, bird_node=birds_id, fish_node=fish_id, reptile_node=reptile_id)
 
-        run_visual_2d(
-            out_dir / f"three_2d_plots_rotre_hierarchy{plot_tag}.png",
-            g_whitened,
-            vocab_list,
-            idx_sets,
-            dirs_original,
-            ids,
-        )
-
-        run_visual_3d(
-            out_dir / f"two_3d_plots_rotre_hierarchy{plot_tag}.png",
-            g_whitened,
-            idx_sets,
-            dirs_original,
-            ids,
-        )
-
-
-    """
-    Save a summary of the main metrics in a JSON file, for easier experiment tracking and comparison with future runs. Also save a text log with the main results and stats.
-    """
-    metrics_summary = {
-        "num_total_nodes_with_members": len(node_members),
-        "num_nodes_with_dirs_original": len(dirs_original),
-        "num_nodes_used_for_metrics": len(kept_nodes),
-        "animal_root": int(animal_root),
-        "plant_root": int(plant_root),
-        "inverse_relation": bool(args.inverse_relation),
-    }
-    if run_all or "visualization" in experiments:
-        metrics_summary.update({
-            "mammal_node": int(mammals_id),
-            "bird_node": int(birds_id),
-            "fish_node": int(fish_id),
-            "reptile_node": int(reptile_id),
-        })
-    if run_all or "orthogonality" in experiments:
-        metrics_summary.update({
-            "orthogonality": {
-                "b": {
-                    "original_parent": float(np.mean(metrics["b"]["original_parent"])) if metrics["b"]["original_parent"] else None,
-                    "original_random_parent": float(np.mean(metrics["b"]["original_random_parent"])) if metrics["b"]["original_random_parent"] else None,
-                    "shuffled_parent": float(np.mean(metrics["b"]["shuffled_parent"])) if metrics["b"]["shuffled_parent"] else None,
-                },
-                "e": {
-                    "original_parent": float(np.mean(metrics["e"]["original_parent"])) if metrics["e"]["original_parent"] else None,
-                    "original_random_parent": float(np.mean(metrics["e"]["original_random_parent"])) if metrics["e"]["original_random_parent"] else None,
-                    "shuffled_parent": float(np.mean(metrics["e"]["shuffled_parent"])) if metrics["e"]["shuffled_parent"] else None,
-                },
+        missing = [k for k, v in ids.items() if v not in dirs_original]
+        if missing:
+            print(
+                "Missing directional estimates for: " + ", ".join(missing) +
+                ". Try lowering --min_category_size."
+            )
+        else:
+            idx_sets = {
+                name: descendant_indices(node, hgraph, ent2idx, max_depth=5) for name, node in ids.items()
             }
-        })
-    if run_all or "feature_projection" in experiments:
-        metrics_summary.update({
-            "feature_projection": {
-                "num_features": len(proj_stats.get("nodes", [])),
-                "original_train_mean_global": float(np.mean(proj_stats["original"]["train_mean"])) if proj_stats["original"]["train_mean"] else None,
-                "original_test_mean_global": float(np.mean(proj_stats["original"]["test_mean"])) if proj_stats["original"]["test_mean"] else None,
-                "original_random_mean_global": float(np.mean(proj_stats["original"]["random_mean"])) if proj_stats["original"]["random_mean"] else None,
-                "shuffled_train_mean_global": float(np.mean(proj_stats["shuffled"]["train_mean"])) if proj_stats["shuffled"]["train_mean"] else None,
-                "shuffled_test_mean_global": float(np.mean(proj_stats["shuffled"]["test_mean"])) if proj_stats["shuffled"]["test_mean"] else None,
-                "shuffled_random_mean_global": float(np.mean(proj_stats["shuffled"]["random_mean"])) if proj_stats["shuffled"]["random_mean"] else None,
-            },
-        })
-        
-    save_json(out_dir / "metrics_summary.json", metrics_summary)
+
+            run_visual_2d(
+                out_dir / f"three_2d_plots_rotre_hierarchy{plot_tag}.png",
+                g_whitened,
+                vocab_list,
+                idx_sets,
+                dirs_original,
+                ids,
+                panel_path=panel_dir / f"hier2d{plot_tag}.png",
+            )
+
+            run_visual_3d(
+                out_dir / f"two_3d_plots_rotre_hierarchy{plot_tag}.png",
+                g_whitened,
+                idx_sets,
+                dirs_original,
+                ids,
+            )
+
+    save_json(summary_path, summary)
 
     print("Saved outputs to:", out_dir)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--checkpoint", type=str, default="dataset/RotE/model.pt")
-    parser.add_argument("--entity_to_id", type=str, default="dataset/RotE/entity_to_id.pickle")
+    parser.add_argument("--checkpoint", type=str, default="data/KGEmodels/legacy/RotE/model.pt")
+    parser.add_argument("--entity_to_id", type=str, default="data/KGEmodels/legacy/RotE/entity_to_id.pickle")
     
-    parser.add_argument("--concepts_csv", type=str, default="dataset/concepts.csv")
-    parser.add_argument("--concept_relations_csv", type=str, default="dataset/concept_relations.csv")
+    parser.add_argument("--concepts_csv", type=str, default="data/sources/ukc/concepts.csv")
+    parser.add_argument("--dataset", type=str, required=True,
+                        help="graph to analyse, a folder of data/graph; needs data_build/build_geom.py run for it")
     
     parser.add_argument("--hierarchy_relation_type", type=int, default=20)
     parser.add_argument("--inverse_relation", action="store_true", help="If set, will invert the hierarchy relation type for analysis.")
@@ -288,7 +308,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--feature_random_sample_size", type=int, default=20000)
     
     parser.add_argument("--seed", type=int, default=100)
-    parser.add_argument("--output_dir", type=str, default="geometry/outputs")
+    parser.add_argument("--output_dir", type=str, default="kge_runs/pipelines/geometry/outputs")
     
     # what experiments to run, for example, "all" or "heatmap,orthogonality,feature_projection,visualization"
     parser.add_argument("--experiments", type=str, default="all")
