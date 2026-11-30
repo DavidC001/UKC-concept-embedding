@@ -15,6 +15,7 @@ from models import all_models
 from optimizers import KGOptimizer, build_regularizers
 from utils.train import get_savedir, avg_both, format_metrics, count_params, scalar_metrics
 from utils.config import build_parser
+from utils.export import write_model
 
 
 def train(args):
@@ -263,6 +264,8 @@ def train(args):
         with open(args.results_file, "w") as f:
             json.dump(summary, f, indent=2)
         logging.info(f"\t Wrote summary to {args.results_file}")
+    if args.export_dir:
+        write_model(model.state_dict(), dataset_path, args.export_dir)
     wandb.finish()
 
 

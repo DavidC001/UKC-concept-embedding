@@ -53,5 +53,6 @@ def build_parser() -> argparse.ArgumentParser:
     # === OUTPUT ===
     parser.add_argument("--save_dir", default=None, type=str, help="Fixed output directory (default: logs/<date>/<dataset>/<model>_<time>)")
     parser.add_argument("--results_file", default=None, type=str, help="If set, write final valid/test metrics and the best checkpoint path to this JSON file")
+    parser.add_argument("--export_dir", default=None, type=str, help="If set, write model.pt of the best checkpoint here (with entity_to_id.pickle when the entity table is compacted to the dataset's graph), as geometry/mapping/WSD read it (utils/export.py)")
 
     return parser
