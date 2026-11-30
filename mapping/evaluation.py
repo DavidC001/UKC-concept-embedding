@@ -23,12 +23,11 @@ def cosine_and_mse(mapped: np.ndarray, targets: np.ndarray) -> tuple[float, floa
     return float(cosine), float(mse)
 
 
-def hits_at_k(
-    concept_ids: np.ndarray, top_idx: np.ndarray, idx_to_entity: dict[int, str], ks: tuple[int, ...] = (1, 10)
-) -> dict[str, float]:
-    """Share of concepts found among their own k nearest neighbours, for every k up to the retrieved depth."""
-    found = np.array([[idx_to_entity[int(j)] == str(c) for j in row] for c, row in zip(concept_ids, top_idx)])
-    return {f"hits@{k}": float(found[:, :k].any(axis=1).mean()) for k in ks if k <= top_idx.shape[1]}
+def ranking_metrics(ranks: np.ndarray, ks: tuple[int, ...] = (1, 10)) -> dict[str, float]:
+    """MRR and hits@k from the exact rank of each gold concept among all KGE vectors (rows without a gold,
+    rank <= 0, are left out)."""
+    r = ranks[ranks > 0].astype(np.float64)
+    return {"mrr": float((1.0 / r).mean()), **{f"hits@{k}": float((r <= k).mean()) for k in ks}}
 
 
 def _resolve_label(raw_id: str, id_to_label: dict[str, str] | None) -> str:
@@ -42,10 +41,12 @@ def topk_neighbors(
     mapped: np.ndarray,
     targets: np.ndarray,
     top_k: int,
+    gold_idx: np.ndarray,
     score: str = "dot",
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Top-k neighbours of the raw mapped vectors among the raw KGE vectors, in chunks: score="dot" ranks
-    by inner product, score="cosine" normalises both sides first."""
+    by inner product, score="cosine" normalises both sides first. Also returns the 1-based rank of each
+    row's gold vector gold_idx among all of them (strictly higher scores + 1; 0 where gold_idx < 0)."""
     if top_k <= 0:
         raise ValueError("top_k must be > 0")
     if score not in ("dot", "cosine"):
@@ -61,6 +62,7 @@ def topk_neighbors(
 
     out_idx = np.zeros((mapped_q.shape[0], k), dtype=np.int32)
     out_scores = np.zeros((mapped_q.shape[0], k), dtype=np.float32)
+    out_ranks = np.zeros(mapped_q.shape[0], dtype=np.int64)
 
     # never materialize the full (n_mapped x n_rote) similarity matrix
     for start in range(0, mapped_q.shape[0], 1000):
@@ -72,8 +74,13 @@ def topk_neighbors(
         sorted_idx = np.argsort(-batch_scores, axis=1)
         out_idx[start:end] = np.take_along_axis(batch_idx, sorted_idx, axis=1)
         out_scores[start:end] = np.take_along_axis(batch_scores, sorted_idx, axis=1)
-    
-    return out_idx, out_scores
+
+        gold = gold_idx[start:end]
+        has = gold >= 0
+        gold_score = batch_sim[np.arange(end - start), np.where(has, gold, 0)]
+        out_ranks[start:end] = np.where(has, 1 + (batch_sim > gold_score[:, None]).sum(axis=1), 0)
+
+    return out_idx, out_scores, out_ranks
 
 
 def save_topk_report(
@@ -144,7 +151,7 @@ def compute_metrics(
         cfg: PipelineConfig
     ) -> dict:
     """Compute metrics for a given split using the trained mapper model: cosine and MSE against the KGE
-    targets, hits@k of the top-k neighbours and geodesic distances."""
+    targets, MRR and hits@k of the gold concept among all KGE vectors, and geodesic distances."""
     indices = np.asarray(split.indices, dtype=np.int64)
     ids = aligned_ids[indices]
     gloss_emb = torch.from_numpy(X[indices])
@@ -165,7 +172,10 @@ def compute_metrics(
         concept_ids=ids,
         mapped_embeddings=mapped,  # raw mapper outputs; normalise downstream for cosine
     )
-    top_idx, top_scores = topk_neighbors(mapped=mapped, targets=rote_emb, top_k=cfg.training.top_k, score=cfg.model.score)
+    entity_to_idx = {str(ent): idx for idx, ent in idx_to_entity.items()}
+    gold_idx = np.array([entity_to_idx.get(str(c), -1) for c in ids], dtype=np.int64)
+    top_idx, top_scores, ranks = topk_neighbors(mapped=mapped, targets=rote_emb, top_k=cfg.training.top_k,
+                                                gold_idx=gold_idx, score=cfg.model.score)
     save_topk_report(
         out_path=cfg.output_dir / f"topk_neighbors_{split_name}.csv",
         concept_ids=ids,
@@ -176,7 +186,9 @@ def compute_metrics(
         entity_id_to_label=entity_id_to_label,
     )
     print(f"Saved top-k report: {cfg.output_dir / f'topk_neighbors_{split_name}.csv'}")
-    metrics = {"cosine": cosine, "mse": mse, **hits_at_k(ids, top_idx, idx_to_entity)}
+    ranking = ranking_metrics(ranks)
+    print(f"{split_name.capitalize()} " + " | ".join(f"{k}: {v:.4f}" for k, v in ranking.items()))
+    metrics = {"cosine": cosine, "mse": mse, **ranking}
     
     if cfg.training.run_geodesic:
         summary = run_geodesic_analysis(
