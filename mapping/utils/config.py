@@ -48,10 +48,16 @@ class ModelConfig:
     
 @dataclass
 class TrainingConfig:
-    mapper_batch_size: int = 40000
-    """Batch size for training the mapper"""
-    epochs: int = 100
-    """Number of training epochs"""
+    mapper_batch_size: int = 4096
+    """Batch size for training the mapper (the validation curves of 2026-11-30: 4096 reaches the plateau of
+    40000 in the same number of optimizer steps, in ~10x less time)"""
+    epochs: int = 1000
+    """Maximum number of training epochs (with a validation split, early stopping usually ends training first)"""
+    val_ratio: float = 0.1
+    """Fraction of the train split held out for validation and early stopping (0 = no validation: train for
+    exactly `epochs`, the behaviour before 2026-11-30). The test split is never used for any choice."""
+    patience: int = 30
+    """Epochs without a better validation MRR before training stops; the best epoch's weights are kept"""
     lr: float = 1e-3
     """Learning rate"""
     weight_decay: float = 1e-2
@@ -100,7 +106,9 @@ def parse_args() -> PipelineConfig:
     
     # === Training arguments ===
     parser.add_argument( "--mapper-batch-size",  type=int,  default=defaults.training.mapper_batch_size )
-    parser.add_argument( "--epochs",  type=int,  default=defaults.training.epochs )
+    parser.add_argument( "--epochs",  type=int,  default=defaults.training.epochs, help="maximum epochs" )
+    parser.add_argument( "--val-ratio",  type=float,  default=defaults.training.val_ratio, help="validation fraction of the train split (0 = none, fixed epochs)" )
+    parser.add_argument( "--patience",  type=int,  default=defaults.training.patience, help="epochs without a better validation MRR before stopping" )
     parser.add_argument( "--lr",  type=float,  default=defaults.training.lr )
     parser.add_argument( "--weight-decay",  type=float,  default=defaults.training.weight_decay )
     parser.add_argument( "--test-ratio",  type=float,  default=defaults.training.test_ratio )
@@ -144,6 +152,8 @@ def parse_args() -> PipelineConfig:
         training=TrainingConfig(
             mapper_batch_size=args.mapper_batch_size,
             epochs=args.epochs,
+            val_ratio=args.val_ratio,
+            patience=args.patience,
             lr=args.lr,
             weight_decay=args.weight_decay,
             test_ratio=args.test_ratio,
