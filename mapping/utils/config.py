@@ -58,6 +58,8 @@ class TrainingConfig:
     exactly `epochs`, the behaviour before 2026-11-30). The test split is never used for any choice."""
     patience: int = 30
     """Epochs without a better validation MRR before training stops; the best epoch's weights are kept"""
+    val_only: bool = False
+    """Score only the validation split (model selection): metrics_summary.json holds just the training curves"""
     lr: float = 1e-3
     """Learning rate"""
     weight_decay: float = 1e-2
@@ -108,6 +110,7 @@ def parse_args() -> PipelineConfig:
     parser.add_argument( "--mapper-batch-size",  type=int,  default=defaults.training.mapper_batch_size )
     parser.add_argument( "--epochs",  type=int,  default=defaults.training.epochs, help="maximum epochs" )
     parser.add_argument( "--val-ratio",  type=float,  default=defaults.training.val_ratio, help="validation fraction of the train split (0 = none, fixed epochs)" )
+    parser.add_argument( "--val-only", action="store_true", help="score only the validation split (for model selection; train and test are not scored)" )
     parser.add_argument( "--patience",  type=int,  default=defaults.training.patience, help="epochs without a better validation MRR before stopping" )
     parser.add_argument( "--lr",  type=float,  default=defaults.training.lr )
     parser.add_argument( "--weight-decay",  type=float,  default=defaults.training.weight_decay )
@@ -154,6 +157,7 @@ def parse_args() -> PipelineConfig:
             epochs=args.epochs,
             val_ratio=args.val_ratio,
             patience=args.patience,
+            val_only=args.val_only,
             lr=args.lr,
             weight_decay=args.weight_decay,
             test_ratio=args.test_ratio,

@@ -55,6 +55,8 @@ def main() -> None:
         generator=generator,
     )
     train_set, val_set, val_gold = train_full, None, None
+    if cfg.training.val_only and cfg.training.val_ratio <= 0:
+        raise SystemExit("--val-only needs a validation split (--val-ratio > 0)")
     if cfg.training.val_ratio > 0:
         n_val = int(round(len(train_full) * cfg.training.val_ratio))
         perm = torch.randperm(len(train_full), generator=torch.Generator().manual_seed(cfg.random_seed + 1)).tolist()
@@ -84,7 +86,9 @@ def main() -> None:
         out_dim=Y.shape[1],
     )
 
-    metrics = {
+    # --val-only (model selection, e.g. the KGE finalists of kge_runs/launch/campaign.sh): only the validation
+    # curves; neither train nor test is scored, so the test split plays no part in any choice
+    metrics = {} if cfg.training.val_only else {
         split_name: compute_metrics(
             split, split_name, model, cfg.device,
             aligned_ids=aligned_ids, X=X, rote_emb=rote_emb,
