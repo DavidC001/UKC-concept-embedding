@@ -1,62 +1,38 @@
-"""Encoder backbone implementations."""
+"""LoRA-tuned transformer encoder producing the usage centroids' features."""
 
 import torch
 import torch.nn as nn
-
+import torch.nn.functional as F
+from peft import LoraConfig, TaskType, get_peft_model
 from transformers import AutoModel, AutoTokenizer
 
-try:
-    from peft import LoraConfig, TaskType, get_peft_model
-
-    HAS_PEFT = True
-except Exception:
-    HAS_PEFT = False
+from data_build.wsd_utils.encode import LAYERS  # the features of the precomputed vectors and usage centroids
+from WSD.config import EncoderConfig
 
 
 class EncoderBackbone(nn.Module):
-    def __init__(
-        self,
-        model_name,
-        train_mode="full",
-        lora_r=8,
-        lora_alpha=16,
-        lora_dropout=0.1,
-    ):
+    """Target-word vector = mean over its subwords of the mean of the last 4 hidden layers, L2-normalised."""
+
+    def __init__(self, config: EncoderConfig, lora_dropout: float = 0.1, bf16: bool = True):
         super().__init__()
-        self.model = AutoModel.from_pretrained(model_name)
-        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self.hidden_size = int(self.model.config.hidden_size)
+        model = AutoModel.from_pretrained(config.model_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(config.model_name)
+        self.hidden_size = int(model.config.hidden_size)
+        self.bf16 = bool(bf16)
+        lora_cfg = LoraConfig(
+            task_type=TaskType.FEATURE_EXTRACTION,
+            r=int(config.lora_r),
+            lora_alpha=int(config.lora_alpha),
+            lora_dropout=float(lora_dropout),
+            bias="none",
+            target_modules=["query", "key", "value"],
+        )
+        self.model = get_peft_model(model, lora_cfg)
 
-        if train_mode == "frozen":
-            for p in self.model.parameters():
-                p.requires_grad = False
-        elif train_mode == "lora":
-            if not HAS_PEFT:
-                raise ImportError("LoRA mode requires peft. Install with: pip install peft")
-
-            lora_cfg = LoraConfig(
-                task_type=TaskType.FEATURE_EXTRACTION,
-                r=int(lora_r),
-                lora_alpha=int(lora_alpha),
-                lora_dropout=float(lora_dropout),
-                bias="none",
-                target_modules=["query", "key", "value"],
-            )
-            self.model = get_peft_model(self.model, lora_cfg)
-        elif train_mode != "full":
-            raise ValueError("encoder train mode must be one of: full, lora, frozen")
-
-    def forward(self, input_ids, attention_mask, target_token_idx=None):
-        out = self.model(input_ids=input_ids, attention_mask=attention_mask)
-        hidden = out.last_hidden_state
-
-        if target_token_idx is None:
-            raise RuntimeError("target_last_subword pooling requires target_token_idx in batch")
-
-        if target_token_idx.device != hidden.device:
-            target_token_idx = target_token_idx.to(hidden.device)
-
-        seq_len = hidden.shape[1]
-        target_token_idx = target_token_idx.clamp(min=0, max=seq_len - 1)
-        batch_idx = torch.arange(hidden.shape[0], device=hidden.device)
-        return hidden[batch_idx, target_token_idx, :]
+    def forward(self, input_ids, attention_mask, target_mask):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16 and input_ids.is_cuda):
+            out = self.model(input_ids=input_ids, attention_mask=attention_mask, output_hidden_states=True)
+        hidden = torch.stack([out.hidden_states[l] for l in LAYERS]).mean(0).float()
+        m = target_mask.to(hidden.device).float()
+        emb = (hidden * m[..., None]).sum(1) / m.sum(1, keepdim=True).clamp_min(1)
+        return F.normalize(emb, dim=-1)

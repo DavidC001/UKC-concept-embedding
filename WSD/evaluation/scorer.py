@@ -1,8 +1,7 @@
-"""Scorer integration and reporting helpers."""
+"""Scores a predictions file against a gold standard with the official Java scorer, per subset (POS, seen/unseen, ...)."""
 
 import os
 import re
-import statistics
 import subprocess
 
 SUBSETS = [
@@ -57,15 +56,38 @@ def compile_scorer_if_needed(scorer_java_path):
     if os.path.exists(scorer_class):
         return scorer_dir
 
-    result = subprocess.run(
-        ["javac", scorer_java_path],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        result = subprocess.run(["javac", scorer_java_path], capture_output=True, text=True, timeout=120)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        print(f"WARNING: cannot compile Scorer.java ({e!r}); no gold-standard scores in this run")
+        return None
     if result.returncode != 0:
         print(f"Warning: Failed to compile Scorer.java: {result.stderr.strip()}")
         return None
     return scorer_dir
+
+
+def _run_scorer(scorer_dir, gold_path, predictions_file, title):
+    """(precision, recall, f1) from Scorer.java, or None with a warning: a failed subset is left out of the
+    results, never reported as 0."""
+    try:
+        result = subprocess.run(
+            ["java", "-cp", scorer_dir, "Scorer", gold_path, predictions_file],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        print(f"WARNING: scorer failed on subset {title!r} ({e!r}); subset left out")
+        return None
+    p_match = re.search(r"P=\s*([\d.]+)%", result.stdout)
+    r_match = re.search(r"R=\s*([\d.]+)%", result.stdout)
+    f1_match = re.search(r"F1=\s*([\d.]+)%", result.stdout)
+    if result.returncode != 0 or not (p_match and r_match and f1_match):
+        print(f"WARNING: scorer produced no metrics on subset {title!r} (returncode {result.returncode}); subset left out\n"
+              f"  stdout: {result.stdout.strip()[-500:]}\n  stderr: {result.stderr.strip()[-500:]}")
+        return None
+    return float(p_match.group(1)), float(r_match.group(1)), float(f1_match.group(1))
 
 
 def evaluate_with_gold_standard(
@@ -75,9 +97,12 @@ def evaluate_with_gold_standard(
     concept_id_to_index,
     uk_id_to_concept_id,
     tsv_file=None,
+    split="split",
 ):
-    """Evaluate predictions against SemEval gold subsets using Scorer.java."""
+    """Evaluate predictions against SemEval gold subsets using Scorer.java. The filtered gold files go to
+    <predictions dir>/filtered_gold/<split>/. Subsets the scorer fails on are missing from the result."""
     id_to_pos = load_id_to_pos(tsv_file) if tsv_file else {}
+    warned_pos = False
     
     gold_standards = [
         {"title": "ALL", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": None},
@@ -107,7 +132,7 @@ def evaluate_with_gold_standard(
             if parts:
                 predicted_ids.add(parts[0])
 
-    filtered_dir = os.path.join(os.path.dirname(predictions_file), "filtered_gold")
+    filtered_dir = os.path.join(os.path.dirname(predictions_file), "filtered_gold", split)
     os.makedirs(filtered_dir, exist_ok=True)
 
     results = {}
@@ -119,6 +144,12 @@ def evaluate_with_gold_standard(
 
         gold_path = os.path.join(gold_dir, gold_file)
         if not os.path.exists(gold_path):
+            continue
+        if pos_tags is not None and not id_to_pos:
+            # without the POS map the subset would be the whole gold, reported under a POS label
+            if not warned_pos:
+                print(f"WARNING: no POS map from {tsv_file}; POS subsets skipped")
+                warned_pos = True
             continue
 
         filtered_lines = []
@@ -138,7 +169,7 @@ def evaluate_with_gold_standard(
                     if gid_prefix not in id_prefixes:
                         continue
 
-                if pos_tags is not None and id_to_pos:
+                if pos_tags is not None:
                     gid_pos = id_to_pos.get(gid)
                     if gid_pos not in pos_tags:
                         continue
@@ -175,243 +206,14 @@ def evaluate_with_gold_standard(
             "coverage_gold_pct": coverage_gold,
             "coverage_predicted_pct": coverage_pred,
             "gold_total": total_gold_lines,
-            "precision": 0.0,
-            "recall": 0.0,
-            "f1": 0.0,
         }
-
-        result = subprocess.run(
-            ["java", "-cp", scorer_dir, "Scorer", filtered_path, predictions_file],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            output = result.stdout
-            p_match = re.search(r"P=\s*([\d.]+)%", output)
-            r_match = re.search(r"R=\s*([\d.]+)%", output)
-            f1_match = re.search(r"F1=\s*([\d.]+)%", output)
-            if p_match and r_match and f1_match:
-                metrics["precision"] = float(p_match.group(1))
-                metrics["recall"] = float(r_match.group(1))
-                metrics["f1"] = float(f1_match.group(1))
-
+        if not filtered_lines:
+            # an empty subset of this split (e.g. S2 or ADJ on the SemEval-2007 eval split): nothing to score
+            continue
+        scored = _run_scorer(scorer_dir, filtered_path, predictions_file, title)
+        if scored is None:
+            continue
+        metrics["precision"], metrics["recall"], metrics["f1"] = scored
         results[title] = metrics
 
     return results
-
-
-def print_scores_table(title, scores):
-    print(f"\n{title}")
-    print(f"{'Subset':35} {'Gold':>8} {'Evaluated':>10} {'Coverage%':>10} {'P':>8} {'R':>8} {'F1':>8}")
-    print("-" * 95)
-    for subset in SUBSETS:
-        m = scores.get(subset, {})
-        print(
-            f"{subset:35} "
-            f"{int(m.get('gold_total', 0)):>8} "
-            f"{int(m.get('effective_size', 0)):>10} "
-            f"{float(m.get('coverage_gold_pct', 0.0)):>10.1f} "
-            f"{float(m.get('precision', 0.0)):>8.1f} "
-            f"{float(m.get('recall', 0.0)):>8.1f} "
-            f"{float(m.get('f1', 0.0)):>8.1f}"
-        )
-
-
-def _scores_table_lines(title, scores):
-    lines = [
-        title,
-        f"{'Subset':35} {'Gold':>8} {'Evaluated':>10} {'Coverage%':>10} {'P':>8} {'R':>8} {'F1':>8}",
-        "-" * 95,
-    ]
-
-    for subset in SUBSETS:
-        m = scores.get(subset, {})
-        lines.append(
-            f"{subset:35} "
-            f"{int(m.get('gold_total', 0)):>8} "
-            f"{int(m.get('effective_size', 0)):>10} "
-            f"{float(m.get('coverage_gold_pct', 0.0)):>10.1f} "
-            f"{float(m.get('precision', 0.0)):>8.1f} "
-            f"{float(m.get('recall', 0.0)):>8.1f} "
-            f"{float(m.get('f1', 0.0)):>8.1f}"
-        )
-
-    return lines
-
-
-def _mean_std(values):
-    if not values:
-        return 0.0, 0.0
-    mean = statistics.mean(values)
-    std = statistics.stdev(values) if len(values) > 1 else 0.0
-    return mean, std
-
-
-def aggregate_scores(scores_list):
-    if not scores_list:
-        return {}
-
-    aggregated = {}
-    for subset in SUBSETS:
-        gold_total = int(scores_list[0].get(subset, {}).get("gold_total", 0))
-        effective_values = []
-        coverage_values = []
-        precision_values = []
-        recall_values = []
-        f1_values = []
-
-        for scores in scores_list:
-            metrics = scores.get(subset, {})
-            effective_values.append(float(metrics.get("effective_size", 0.0)))
-            coverage_values.append(float(metrics.get("coverage_gold_pct", 0.0)))
-            precision_values.append(float(metrics.get("precision", 0.0)))
-            recall_values.append(float(metrics.get("recall", 0.0)))
-            f1_values.append(float(metrics.get("f1", 0.0)))
-
-        effective_mean, effective_std = _mean_std(effective_values)
-        coverage_mean, coverage_std = _mean_std(coverage_values)
-        precision_mean, precision_std = _mean_std(precision_values)
-        recall_mean, recall_std = _mean_std(recall_values)
-        f1_mean, f1_std = _mean_std(f1_values)
-
-        aggregated[subset] = {
-            "gold_total": gold_total,
-            "effective_size_mean": effective_mean,
-            "effective_size_std": effective_std,
-            "coverage_gold_pct_mean": coverage_mean,
-            "coverage_gold_pct_std": coverage_std,
-            "precision_mean": precision_mean,
-            "precision_std": precision_std,
-            "recall_mean": recall_mean,
-            "recall_std": recall_std,
-            "f1_mean": f1_mean,
-            "f1_std": f1_std,
-        }
-
-    return aggregated
-
-
-def _format_mean_std(mean, std, decimals=1):
-    return f"{mean:.{decimals}f} +/- {std:.{decimals}f}"
-
-
-def print_aggregate_scores_table(title, scores_list):
-    aggregated = aggregate_scores(scores_list)
-    print(f"\n{title}")
-    if not aggregated:
-        print("No scores available.")
-        return
-
-    print(
-        f"{'Subset':35} {'Gold':>8} {'Evaluated':>18} {'Coverage%':>18} "
-        f"{'P':>18} {'R':>18} {'F1':>18}"
-    )
-    print("-" * 135)
-
-    for subset in SUBSETS:
-        m = aggregated.get(subset, {})
-        print(
-            f"{subset:35} "
-            f"{int(m.get('gold_total', 0)):>8} "
-            f"{_format_mean_std(m.get('effective_size_mean', 0.0), m.get('effective_size_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('coverage_gold_pct_mean', 0.0), m.get('coverage_gold_pct_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('precision_mean', 0.0), m.get('precision_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('recall_mean', 0.0), m.get('recall_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('f1_mean', 0.0), m.get('f1_std', 0.0)):>18}"
-        )
-
-
-def _aggregate_scores_table_lines(title, scores_list):
-    aggregated = aggregate_scores(scores_list)
-    lines = [title]
-    if not aggregated:
-        lines.append("No scores available.")
-        return lines
-
-    lines.append(
-        f"{'Subset':35} {'Gold':>8} {'Evaluated':>18} {'Coverage%':>18} "
-        f"{'P':>18} {'R':>18} {'F1':>18}"
-    )
-    lines.append("-" * 135)
-
-    for subset in SUBSETS:
-        m = aggregated.get(subset, {})
-        lines.append(
-            f"{subset:35} "
-            f"{int(m.get('gold_total', 0)):>8} "
-            f"{_format_mean_std(m.get('effective_size_mean', 0.0), m.get('effective_size_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('coverage_gold_pct_mean', 0.0), m.get('coverage_gold_pct_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('precision_mean', 0.0), m.get('precision_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('recall_mean', 0.0), m.get('recall_std', 0.0)):>18} "
-            f"{_format_mean_std(m.get('f1_mean', 0.0), m.get('f1_std', 0.0)):>18}"
-        )
-
-    return lines
-
-
-def append_aggregate_report(report_file, title, scores_list):
-    with open(report_file, "a", encoding="utf-8") as f:
-        for line in _aggregate_scores_table_lines(title, scores_list):
-            f.write(line + "\n")
-        f.write("\n\n")
-
-
-def append_evaluation_report(report_file, epoch, eval_scores, test_scores):
-    with open(report_file, "a", encoding="utf-8") as f:
-        f.write(f"Epoch {epoch}\n")
-        f.write("=" * 95 + "\n")
-
-        if eval_scores:
-            for line in _scores_table_lines("Eval Set Coverage & Scores", eval_scores):
-                f.write(line + "\n")
-        else:
-            f.write("Eval Set Coverage & Scores\n")
-            f.write("No eval scores available.\n")
-
-        f.write("\n")
-
-        if test_scores:
-            for line in _scores_table_lines("Test Set Coverage & Scores", test_scores):
-                f.write(line + "\n")
-        else:
-            f.write("Test Set Coverage & Scores\n")
-            f.write("No test scores available.\n")
-
-        f.write("\n\n")
-
-
-def log_scores_to_wandb(prefix, scores, wandb_module):
-    if not scores:
-        return
-    for category, metrics in scores.items():
-        if not metrics:
-            continue
-        wandb_module.log(
-            {
-                f"{prefix}/precision/{category}": float(metrics.get("precision", 0.0)),
-                f"{prefix}/recall/{category}": float(metrics.get("recall", 0.0)),
-                f"{prefix}/f1/{category}": float(metrics.get("f1", 0.0)),
-                f"{prefix}/coverage_gold_pct/{category}": float(metrics.get("coverage_gold_pct", 0.0)),
-            }
-        )
-
-
-def log_aggregate_scores_to_wandb(prefix, scores_list, wandb_module):
-    aggregated = aggregate_scores(scores_list)
-    if not aggregated:
-        return
-
-    for category, metrics in aggregated.items():
-        wandb_module.log(
-            {
-                f"{prefix}/mean/precision/{category}": float(metrics.get("precision_mean", 0.0)),
-                f"{prefix}/std/precision/{category}": float(metrics.get("precision_std", 0.0)),
-                f"{prefix}/mean/recall/{category}": float(metrics.get("recall_mean", 0.0)),
-                f"{prefix}/std/recall/{category}": float(metrics.get("recall_std", 0.0)),
-                f"{prefix}/mean/f1/{category}": float(metrics.get("f1_mean", 0.0)),
-                f"{prefix}/std/f1/{category}": float(metrics.get("f1_std", 0.0)),
-                f"{prefix}/mean/coverage_gold_pct/{category}": float(metrics.get("coverage_gold_pct_mean", 0.0)),
-                f"{prefix}/std/coverage_gold_pct/{category}": float(metrics.get("coverage_gold_pct_std", 0.0)),
-            }
-        )

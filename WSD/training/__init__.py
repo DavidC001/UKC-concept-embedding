@@ -1,5 +1,1 @@
-"""Training orchestration for unified WSD."""
-
-from .pipeline import train
-
-__all__ = ["train"]
+"""Optimisation: loss and epochs (engine.py), the training loop with early stopping and stage 2 (trainer.py)."""
