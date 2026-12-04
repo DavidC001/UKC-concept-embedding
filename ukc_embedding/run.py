@@ -195,6 +195,9 @@ def train(args):
     os.makedirs(model_dir, exist_ok=True) 
 
     best_path = os.path.join(model_dir, f"model_{timestamp}_best.pt")
+    if best_epoch is None:  # no validation check ran (max_epochs < valid): the last weights are the model
+        torch.save(model.state_dict(), best_path)
+        logging.info("\t No validation check ran: using the weights of the last epoch")
     logging.info(f"\t Loading best model saved at epoch {best_epoch}")
     model.load_state_dict(torch.load(best_path, map_location=device))
 
