@@ -56,13 +56,19 @@ class UsageClassifier(nn.Module):
         input_dim: int,
         model_config: ModelConfig,
         usage_config: UsageConfig,
+        loo_dim=None,
         encoder_backbone=None,
         structured_logits=None,
     ):
+        """loo_dim: width of the vectors the leave-one-out removes from the centroids (must be theirs)."""
         super().__init__()
         kge = table.embeddings
         num_concepts, self.kge_dim = int(kge.shape[0]), int(kge.shape[1])
         usage_dim = int(usage_config.dim)
+        centroid_dim = int(table.centroids.shape[1])
+        if usage_config.loo and loo_dim != centroid_dim:
+            raise ValueError(f"leave-one-out removes {loo_dim}-d context vectors from {centroid_dim}-d usage centroids: "
+                             "build the centroids and --data-file with the same encoder features")
         self.encoder_backbone = encoder_backbone
         self.structured_logits = structured_logits
         self.projector = Projector(
@@ -77,7 +83,7 @@ class UsageClassifier(nn.Module):
         if table.centroids.shape[0] != num_concepts:
             raise ValueError(f"centroids have {table.centroids.shape[0]} rows, the concept table {num_concepts}")
         self.gloss_emb = nn.Parameter(table.centroids.float(), requires_grad=False)
-        self.gloss_proj = nn.Linear(table.centroids.shape[1], usage_dim)
+        self.gloss_proj = nn.Linear(centroid_dim, usage_dim)
         # the KGE rows' mean norm, so a zero baseline table still gets scaled usage vectors
         self._init_gloss_proj_pca(target_norm=table.kge_norm)
         self.register_buffer("usage_n", table.usage_counts.float())
@@ -145,6 +151,7 @@ class UsageClassifier(nn.Module):
     def _usage_scores(self, pe, x, labels):
         """<p_e, usage vector of c> for every concept [B, N], with leave-one-out / hiding of the gold in training."""
         W, b, G, n = self.gloss_proj.weight, self.gloss_proj.bias, self.gloss_emb, self.usage_n
+        # obs[i, c] = <pe_i, W u_c + b> with u_c the unit-norm centroid
         peW = pe @ W                                            # [B, g]
         pb = pe @ b                                             # [B]
         obs = peW @ F.normalize(G, dim=1).t() + pb[:, None]     # observed-usage scores [B, N]
@@ -164,28 +171,34 @@ class UsageClassifier(nn.Module):
             bi = torch.nonzero(labels >= 0, as_tuple=True)[0]
             if bi.numel():
                 j = labels[bi]
-                nj = n[j]
-                nnew = nj - 1 if self.usage_loo else nj.clone()
-                if self.usage_hide_prob > 0:
-                    nnew = torch.where(torch.rand_like(nnew) < self.usage_hide_prob, torch.zeros_like(nnew), nnew)
-                nnew = nnew.clamp_min(0)
-                if self.usage_loo:
-                    # centroid without this context: (n u - x) / (n - 1), from the original means in stage 2
-                    G0 = getattr(self, "centroids0", None)
-                    if G0 is None:
-                        u = (nj[:, None] * G[j] - x[bi]) / nnew.clamp_min(1)[:, None]
-                    else:
-                        u = (nj[:, None] * G0[j] - x[bi]) / nnew.clamp_min(1)[:, None] + (G[j] - G0[j])
-                    obs_j = (peW[bi] * F.normalize(u, dim=1)).sum(1) + pb[bi]
-                else:
-                    obs_j = obs[bi, j]
-                if prior is None:
-                    val = (nnew > 0).float() * obs_j
-                else:
-                    a = nnew / (nnew + tau)
-                    val = a * obs_j + (1 - a) * prior[bi, j]
-                extra = extra.index_put((bi, j), val)
+                extra = extra.index_put((bi, j), self._gold_usage_scores(bi, j, peW, pb, obs, prior, tau, x))
         return extra
+
+    def _gold_usage_scores(self, bi, j, peW, pb, obs, prior, tau, x):
+        """Usage score of the gold sense j of each labelled row bi as if this context were not in training: its
+        count drops by one (leave-one-out) and, with probability hide_prob, to zero (unseen sense)."""
+        G, nj = self.gloss_emb, self.usage_n[j]
+        nnew = nj - 1 if self.usage_loo else nj.clone()
+        if self.usage_hide_prob > 0:
+            nnew = torch.where(torch.rand_like(nnew) < self.usage_hide_prob, torch.zeros_like(nnew), nnew)
+        nnew = nnew.clamp_min(0)
+
+        if self.usage_loo:
+            # centroid without this context: (n u - x) / (n - 1); in stage 2 from the original means, plus the
+            # learned shift of the table
+            G0 = getattr(self, "centroids0", None)
+            base = G[j] if G0 is None else G0[j]
+            u = (nj[:, None] * base - x[bi]) / nnew.clamp_min(1)[:, None]
+            if G0 is not None:
+                u = u + (G[j] - G0[j])
+            obs_j = (peW[bi] * F.normalize(u, dim=1)).sum(1) + pb[bi]
+        else:
+            obs_j = obs[bi, j]
+
+        if prior is None:
+            return (nnew > 0).float() * obs_j
+        a = nnew / (nnew + tau)
+        return a * obs_j + (1 - a) * prior[bi, j]
 
     def score(self, batch):
         x = self.encode(batch)

@@ -84,13 +84,17 @@ def _train_single_run(cfg: PipelineConfig, run_dir: str, run_name: str, run_seed
         wandb_run.define_metric("*", step_metric="epoch")
 
     # load the data, concept table, model, loss, and evaluator
+    encoder_backbone = None
+    if cfg.encoder.mode == "lora":
+        from WSD.model.backbone import EncoderBackbone  # peft / transformers only when the encoder is fine-tuned
+        encoder_backbone = EncoderBackbone(cfg.encoder, lora_dropout=cfg.model.dropout)
     data = load_data(
         data_config=cfg.data,
         encoder_config=cfg.encoder,
         concept_config=cfg.concepts,
         training_config=cfg.training,
-        dropout=cfg.model.dropout,
         needs_frozen=cfg.usage.loo,
+        encoder_backbone=encoder_backbone,
     )
     table = build_concept_table(
         concept_config=cfg.concepts,
@@ -108,6 +112,7 @@ def _train_single_run(cfg: PipelineConfig, run_dir: str, run_name: str, run_seed
         table=table,
         data=data,
         structured_logits=structured_logits,
+        encoder_backbone=encoder_backbone,
         device=cfg.device,
     )
     loss = build_loss_spec(

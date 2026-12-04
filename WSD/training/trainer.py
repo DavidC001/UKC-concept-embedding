@@ -12,7 +12,22 @@ import torch
 from WSD.config import EarlyStoppingConfig, Stage2Config, TrainingConfig
 from WSD.evaluation.evaluator import Evaluator
 from WSD.evaluation.report import append_evaluation_report, print_scores_table, scores_to_wandb_dict
-from WSD.training.engine import LossSpec, is_improved, resolve_monitor_value, run_epoch, run_validation_loss
+from WSD.training.engine import LossSpec, run_epoch, run_validation_loss
+
+
+def monitor_value(monitor, eval_scores, eval_loss):
+    """(score, name) of the monitored quantity, oriented so that higher is better: eval F1, or minus the eval
+    loss. With monitor "eval_f1" and no eval F1 (scorer missing or failed) it falls back to minus the eval loss,
+    with a warning."""
+    if monitor == "eval_f1":
+        value = (eval_scores or {}).get("ALL", {}).get("f1")
+        if value is not None:
+            return float(value), "eval_f1"
+        print("WARNING: no eval F1 this epoch (scorer missing or failed): early stopping falls back to the eval loss")
+        return -float(eval_loss), "-eval_loss_fallback"
+    if monitor == "eval_loss":
+        return -float(eval_loss), "-eval_loss"
+    raise ValueError("early_stopping.monitor must be one of: eval_f1, eval_loss")
 
 
 @dataclass
@@ -131,10 +146,10 @@ def train_model(
                 }
             )
 
-            monitor_value, monitor_name = resolve_monitor_value(monitor=early_stopping_config.monitor, eval_scores=eval_scores, eval_loss=eval_loss)
+            score, monitor_name = monitor_value(early_stopping_config.monitor, eval_scores, eval_loss)
 
-            if is_improved(monitor_value, result.best_monitor_value):
-                result.best_monitor_value = monitor_value
+            if result.best_monitor_value is None or score > result.best_monitor_value:
+                result.best_monitor_value = score
                 result.best_epoch = epoch
                 epochs_without_improvement = 0
                 result.best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -146,7 +161,7 @@ def train_model(
                 # save current evaluation report table in a separate file for the best epoch
                 shutil.copy(report_file, os.path.join(run_dir, "best_evaluation_report.txt"))
 
-                print(f"New best checkpoint at epoch {epoch} ({monitor_name}={monitor_value:.4f})")
+                print(f"New best checkpoint at epoch {epoch} ({monitor_name}={score:.4f})")
             else:
                 epochs_without_improvement += 1
                 print(
@@ -157,7 +172,7 @@ def train_model(
             if wandb_run is not None:
                 epoch_log.update(
                     {
-                        "early_stopping/monitor": float(monitor_value),
+                        "early_stopping/monitor": float(score),
                         "early_stopping/best_monitor": float(result.best_monitor_value),
                         "early_stopping/best_epoch": int(result.best_epoch),
                         "early_stopping/epochs_without_improvement": int(epochs_without_improvement),

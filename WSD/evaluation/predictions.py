@@ -9,12 +9,10 @@ def evaluate_with_candidates(scores, candidates, labels, ids, concept_id_to_inde
     (checked in data.load)."""
     preds = []
     for i in range(len(ids)):
-        label = labels[i]
-        if int(label.item() if isinstance(label, torch.Tensor) else label) == -100:
+        if int(labels[i]) == -100:
             continue
 
-        cand_ids = [] if candidates is None else candidates[i]
-        cand_indices = [concept_id_to_index[int(c)] for c in cand_ids if int(c) in concept_id_to_index]
+        cand_indices = [concept_id_to_index[int(c)] for c in candidates[i] if int(c) in concept_id_to_index]
         if not cand_indices:
             pred_idx = int(scores[i].argmax().item())
         else:

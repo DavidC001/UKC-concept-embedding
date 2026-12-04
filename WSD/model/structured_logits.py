@@ -15,7 +15,7 @@ import torch.nn as nn
 from WSD.config import IS_A, StructuredLogitsConfig
 
 
-def build_structured_adjacency(concept_rel_csv, concept_id_to_index, num_concepts, relation_types=(IS_A,), max_incoming=5):
+def build_structured_adjacency(concept_rel_csv, concept_id_to_index, num_concepts, relation_types, max_incoming):
     """The adjacencies as (indices[2, E], values[E], edge_relation[E]) in embedding-index space.
 
     Row c of A_r lists the concepts whose logits flow into c through relation r:
@@ -25,11 +25,14 @@ def build_structured_adjacency(concept_rel_csv, concept_id_to_index, num_concept
     edge_relation[e] is the position of the edge's relation in `relation_types`.
     """
     relation_types = [int(r) for r in relation_types]
-    relations_df = pd.read_csv(concept_rel_csv, usecols=['relation_type', 'src_con_id', 'trg_con_id'])
-    relations_df = relations_df[relations_df['relation_type'].isin(relation_types)]
+    columns = ["relation_type", "src_con_id", "trg_con_id"]
+    # usecols keeps the file's column order: reselect so the unpacking below does not depend on it
+    relations_df = pd.read_csv(concept_rel_csv, usecols=columns)[columns].apply(pd.to_numeric, errors="raise")
+    relations_df = relations_df[relations_df["relation_type"].isin(relation_types)]
 
     incoming = {r: defaultdict(set) for r in relation_types}
     for rel, src_cid, trg_cid in relations_df.itertuples(index=False):
+        rel = int(rel)
         src_idx = concept_id_to_index.get(int(src_cid))
         trg_idx = concept_id_to_index.get(int(trg_cid))
         if src_idx is None or trg_idx is None or src_idx == trg_idx:
@@ -72,6 +75,9 @@ def build_structured_logits(config: StructuredLogitsConfig, concept_rel_csv, con
         relation_types=config.relations,
         max_incoming=config.max_incoming,
     )
+    if values.numel() == 0:
+        raise ValueError(f"structured logits: no edge of relations {list(config.relations)} between table concepts "
+                         f"in {concept_rel_csv}")
     per_rel = torch.bincount(edge_rel, minlength=len(config.relations)).tolist()
     print(f"Structured logits: {values.numel()} edges over {int(indices[0].unique().numel())} concepts "
           f"(edges per relation {dict(zip(config.relations, per_rel))}, trainable={config.trainable})")

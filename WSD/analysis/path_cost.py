@@ -10,7 +10,7 @@ pick costs). Only multi-candidate instances whose gold and candidates are all in
 
 Prediction files: <pipeline>/<model>/wsd*/<variant>/<stamp>/run_*/test_predictions{_best,_kge_only,_extras_only}.txt
 (UKC concept ids; a plain test_predictions.txt is the last epoch, used, labelled [last epoch], only without _best) plus EWISER key files given with --ewiser name=path (WN 3.0 offsets).
-Usage: python WSD/evaluation/path_cost.py <rel_csv> <test tsv> <filtered_gold dir> <pipeline dir> [...]
+Usage: python WSD/analysis/path_cost.py <rel_csv> <test tsv> <filtered_gold dir> <pipeline dir> [...]
        [--ewiser name=path ...]   (env OUT)
 """
 from __future__ import annotations
@@ -40,7 +40,6 @@ def read_pred(path):
 
 
 def ewiser_pred(path):
-    sys.path.insert(0, str(ROOT))
     from data_build.wsd_utils.wn_map import load
     wn30_to_uk, _ = load()
     from WSD.data.concepts import load_uk_id_to_concept_id

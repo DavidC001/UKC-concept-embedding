@@ -2,6 +2,7 @@
 
 import pickle
 
+import numpy as np
 import pandas as pd
 import torch
 
@@ -27,21 +28,8 @@ def load_uk_id_to_concept_id(csv_path):
     return dict(zip(uk_col[valid].astype("int64"), id_col[valid].astype("int64")))
 
 
-def remap_labels_to_index_space(labels, concept_id_to_index, num_concepts):
-    """Map labels to contiguous model indices; unknown/out-of-range labels become -100."""
-    out = labels.copy()
-    flat = out.reshape(-1)
-
-    for i in range(flat.shape[0]):
-        value = int(flat[i])
-        if value == -100:
-            continue
-
-        mapped = concept_id_to_index.get(value)
-        if mapped is not None:
-            idx = int(mapped)
-            flat[i] = idx if 0 <= idx < num_concepts else -100
-        else:
-            flat[i] = -100
-
-    return out
+def remap_labels_to_index_space(labels, concept_id_to_index):
+    """Concept-id labels as concept-table rows (same shape); -100 (no label) and ids not in the table become -100."""
+    labels = np.asarray(labels)
+    flat = np.fromiter((concept_id_to_index.get(int(v), -100) for v in labels.ravel()), dtype=np.int64, count=labels.size)
+    return flat.reshape(labels.shape)

@@ -4,48 +4,46 @@ import os
 import re
 import subprocess
 
-SUBSETS = [
-    "ALL",
-    "S2",
-    "S3",
-    "S13",
-    "S15",
-    "NOUN",
-    "VERB",
-    "ADJ",
-    "ADV",
-    "Seen Only",
-    "Unseen Only",
-    "Single Candidate Only",
-    "Multiple Candidates Only",
-    "Multiple Candidates Seen Only",
-    "Multiple Candidates Unseen Only",
+ALL_GOLD = "UKC.gold.key.txt"
+
+# (subset, gold file in the gold dir, id prefixes it keeps, POS tags it keeps); None keeps everything
+GOLD_SUBSETS = [
+    ("ALL", ALL_GOLD, None, None),
+    ("S2", ALL_GOLD, {"senseval2"}, None),
+    ("S3", ALL_GOLD, {"senseval3"}, None),
+    ("S13", ALL_GOLD, {"semeval2013"}, None),
+    ("S15", ALL_GOLD, {"semeval2015"}, None),
+    ("NOUN", ALL_GOLD, None, {"NOUN"}),
+    ("VERB", ALL_GOLD, None, {"VERB"}),
+    ("ADJ", ALL_GOLD, None, {"ADJ"}),
+    ("ADV", ALL_GOLD, None, {"ADV"}),
+    ("Seen Only", "UKC.in.test.gold.key.txt", None, None),
+    ("Unseen Only", "UKC.out.test.gold.key.txt", None, None),
+    ("Single Candidate Only", "UKC.single.test.gold.key.txt", None, None),
+    ("Multiple Candidates Only", "UKC.multi.test.gold.key.txt", None, None),
+    ("Multiple Candidates Seen Only", "UKC.multi.in.test.gold.key.txt", None, None),
+    ("Multiple Candidates Unseen Only", "UKC.multi.out.test.gold.key.txt", None, None),
 ]
+
+SUBSETS = [title for title, *_ in GOLD_SUBSETS]
 
 
 def load_id_to_pos(tsv_file):
-    """Load ID -> POS mapping from a TSV file (id in column 0, pos in column 2)."""
+    """ID -> POS from a split TSV (id in column 0, pos in column 2, one header line); {} if the file is missing."""
     id_to_pos = {}
     if not os.path.exists(tsv_file):
         return id_to_pos
-    
-    try:
-        with open(tsv_file, "r", encoding="utf-8", errors="ignore") as f:
-            header = f.readline().strip()  # skip header
-            for line in f:
-                parts = line.strip().split("\t")
-                if len(parts) > 2:
-                    sample_id = parts[0]
-                    pos = parts[2]
-                    if pos:
-                        id_to_pos[sample_id] = pos.upper()
-    except Exception as e:
-        print(f"Warning: Failed to load POS mapping from {tsv_file}: {e}")
-    
+    with open(tsv_file, "r", encoding="utf-8", errors="ignore") as f:
+        next(f, None)
+        for line in f:
+            parts = line.strip().split("\t")
+            if len(parts) > 2 and parts[2]:
+                id_to_pos[parts[0]] = parts[2].upper()
     return id_to_pos
 
 
 def compile_scorer_if_needed(scorer_java_path):
+    """Directory of the compiled Scorer.class (compiled when missing or older than Scorer.java), or None."""
     scorer_java_path = os.path.abspath(scorer_java_path)
     if not os.path.exists(scorer_java_path):
         print(f"Warning: Scorer.java not found at {scorer_java_path}; skipping gold-standard report")
@@ -53,7 +51,8 @@ def compile_scorer_if_needed(scorer_java_path):
 
     scorer_dir = os.path.dirname(scorer_java_path)
     scorer_class = os.path.join(scorer_dir, "Scorer.class")
-    if os.path.exists(scorer_class):
+    # 1 s of slack: a checkout or copy writes both files at about the same time
+    if os.path.exists(scorer_class) and os.path.getmtime(scorer_class) + 1 >= os.path.getmtime(scorer_java_path):
         return scorer_dir
 
     try:
@@ -90,6 +89,44 @@ def _run_scorer(scorer_dir, gold_path, predictions_file, title):
     return float(p_match.group(1)), float(r_match.group(1)), float(f1_match.group(1))
 
 
+def _read_predicted_ids(predictions_file):
+    with open(predictions_file, "r", encoding="utf-8") as f:
+        return {parts[0] for parts in (line.split() for line in f) if parts}
+
+
+def _filter_gold_lines(gold_path, id_prefixes, pos_tags, id_to_pos, predicted_ids, uk_id_to_concept_id,
+                       concept_id_to_index):
+    """(gold lines of the subset with UKC ids as concept ids, number of lines of the gold file). A line is kept
+    when it is in the subset, was predicted, and has at least one gold concept in the table (the others could
+    never be predicted). Gold concepts outside the table stay on the line: the scorer counts a prediction right
+    when it is any of the line's senses, so they cannot lower the scores."""
+    lines, total = [], 0
+    with open(gold_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            parts = line.split()
+            if not parts:
+                continue
+            total += 1
+            gid = parts[0]
+            if id_prefixes is not None and gid.split(".", 1)[0] not in id_prefixes:
+                continue
+            if pos_tags is not None and id_to_pos.get(gid) not in pos_tags:
+                continue
+            if gid not in predicted_ids:
+                continue
+            gold_concepts = []
+            for tok in parts[1:]:
+                try:
+                    concept_id = uk_id_to_concept_id.get(int(tok))
+                except ValueError:
+                    continue
+                if concept_id is not None:
+                    gold_concepts.append(int(concept_id))
+            if any(gc in concept_id_to_index for gc in gold_concepts):
+                lines.append(" ".join([gid] + [str(gc) for gc in gold_concepts]))
+    return lines, total
+
+
 def evaluate_with_gold_standard(
     predictions_file,
     gold_dir,
@@ -101,119 +138,43 @@ def evaluate_with_gold_standard(
 ):
     """Evaluate predictions against SemEval gold subsets using Scorer.java. The filtered gold files go to
     <predictions dir>/filtered_gold/<split>/. Subsets the scorer fails on are missing from the result."""
-    id_to_pos = load_id_to_pos(tsv_file) if tsv_file else {}
-    warned_pos = False
-    
-    gold_standards = [
-        {"title": "ALL", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "S2", "gold_file": "UKC.gold.key.txt", "id_prefixes": {"senseval2"}, "pos_tags": None},
-        {"title": "S3", "gold_file": "UKC.gold.key.txt", "id_prefixes": {"senseval3"}, "pos_tags": None},
-        {"title": "S13", "gold_file": "UKC.gold.key.txt", "id_prefixes": {"semeval2013"}, "pos_tags": None},
-        {"title": "S15", "gold_file": "UKC.gold.key.txt", "id_prefixes": {"semeval2015"}, "pos_tags": None},
-        {"title": "NOUN", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": {"NOUN"}},
-        {"title": "VERB", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": {"VERB"}},
-        {"title": "ADJ", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": {"ADJ"}},
-        {"title": "ADV", "gold_file": "UKC.gold.key.txt", "id_prefixes": None, "pos_tags": {"ADV"}},
-        {"title": "Seen Only", "gold_file": "UKC.in.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "Unseen Only", "gold_file": "UKC.out.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "Single Candidate Only", "gold_file": "UKC.single.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "Multiple Candidates Only", "gold_file": "UKC.multi.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "Multiple Candidates Seen Only", "gold_file": "UKC.multi.in.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-        {"title": "Multiple Candidates Unseen Only", "gold_file": "UKC.multi.out.test.gold.key.txt", "id_prefixes": None, "pos_tags": None},
-    ]
-
     if scorer_dir is None or not os.path.isdir(gold_dir) or not os.path.exists(predictions_file):
         return {}
 
-    predicted_ids = set()
-    with open(predictions_file, "r", encoding="utf-8") as pf:
-        for line in pf:
-            parts = line.strip().replace("\r", "").split()
-            if parts:
-                predicted_ids.add(parts[0])
-
+    id_to_pos = load_id_to_pos(tsv_file) if tsv_file else {}
+    if not id_to_pos:
+        # without the POS map a POS subset would be the whole gold, reported under a POS label
+        print(f"WARNING: no POS map from {tsv_file}; POS subsets skipped")
+    predicted_ids = _read_predicted_ids(predictions_file)
     filtered_dir = os.path.join(os.path.dirname(predictions_file), "filtered_gold", split)
     os.makedirs(filtered_dir, exist_ok=True)
 
     results = {}
-    for spec in gold_standards:
-        title = spec["title"]
-        gold_file = spec["gold_file"]
-        id_prefixes = spec["id_prefixes"]
-        pos_tags = spec["pos_tags"]
-
+    for title, gold_file, id_prefixes, pos_tags in GOLD_SUBSETS:
         gold_path = os.path.join(gold_dir, gold_file)
-        if not os.path.exists(gold_path):
-            continue
-        if pos_tags is not None and not id_to_pos:
-            # without the POS map the subset would be the whole gold, reported under a POS label
-            if not warned_pos:
-                print(f"WARNING: no POS map from {tsv_file}; POS subsets skipped")
-                warned_pos = True
+        if not os.path.exists(gold_path) or (pos_tags is not None and not id_to_pos):
             continue
 
-        filtered_lines = []
-        total_gold_lines = 0
-
-        with open(gold_path, "r", encoding="utf-8", errors="ignore") as gf:
-            for line in gf:
-                line = line.strip().replace("\r", "")
-                if not line:
-                    continue
-                total_gold_lines += 1
-                parts = line.split()
-                gid = parts[0]
-
-                if id_prefixes is not None:
-                    gid_prefix = gid.split(".", 1)[0]
-                    if gid_prefix not in id_prefixes:
-                        continue
-
-                if pos_tags is not None:
-                    gid_pos = id_to_pos.get(gid)
-                    if gid_pos not in pos_tags:
-                        continue
-
-                gold_concepts = []
-                for tok in parts[1:]:
-                    try:
-                        uk_id = int(tok)
-                        concept_id = uk_id_to_concept_id.get(uk_id)
-                        if concept_id is not None:
-                            gold_concepts.append(int(concept_id))
-                    except Exception:
-                        pass
-
-                if gid not in predicted_ids:
-                    continue
-                if not any(gc in concept_id_to_index for gc in gold_concepts):
-                    continue
-
-                converted_line = " ".join([gid] + [str(gc) for gc in gold_concepts])
-                filtered_lines.append(converted_line)
-
+        lines, total = _filter_gold_lines(gold_path, id_prefixes, pos_tags, id_to_pos, predicted_ids,
+                                          uk_id_to_concept_id, concept_id_to_index)
         filtered_path = os.path.join(filtered_dir, gold_file)
-        with open(filtered_path, "w", encoding="utf-8") as outf:
-            for row in filtered_lines:
-                outf.write(row + "\n")
-
-        effective_size = len(filtered_lines)
-        coverage_gold = (effective_size / total_gold_lines * 100.0) if total_gold_lines > 0 else 0.0
-        coverage_pred = (effective_size / len(predicted_ids) * 100.0) if len(predicted_ids) > 0 else 0.0
-
-        metrics = {
-            "effective_size": effective_size,
-            "coverage_gold_pct": coverage_gold,
-            "coverage_predicted_pct": coverage_pred,
-            "gold_total": total_gold_lines,
-        }
-        if not filtered_lines:
+        with open(filtered_path, "w", encoding="utf-8") as f:
+            f.writelines(line + "\n" for line in lines)
+        if not lines:
             # an empty subset of this split (e.g. S2 or ADJ on the SemEval-2007 eval split): nothing to score
             continue
+
         scored = _run_scorer(scorer_dir, filtered_path, predictions_file, title)
         if scored is None:
             continue
-        metrics["precision"], metrics["recall"], metrics["f1"] = scored
-        results[title] = metrics
-
+        precision, recall, f1 = scored
+        results[title] = {
+            "effective_size": len(lines),
+            "coverage_gold_pct": len(lines) / total * 100.0 if total else 0.0,
+            "coverage_predicted_pct": len(lines) / len(predicted_ids) * 100.0 if predicted_ids else 0.0,
+            "gold_total": total,
+            "precision": precision,
+            "recall": recall,
+            "f1": f1,
+        }
     return results

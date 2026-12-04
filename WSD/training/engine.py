@@ -1,4 +1,4 @@
-"""Training loop internals and optimization helpers."""
+"""The loss (candidate-restricted softmax with sampled negatives) and the training / validation-loss epochs."""
 
 from __future__ import annotations
 
@@ -65,10 +65,6 @@ def build_loss_spec(
     return spec
 
 
-def _compute_loss(model, selected_scores, gold_targets):
-    return F.cross_entropy(selected_scores * model.logit_scale, gold_targets)
-
-
 def mask_to_candidates(scores, candidates, gold_targets, concept_id_to_index, neg_pool=None, neg_k=0):
     """Keep only each sample's candidate concepts (plus its gold) in the softmax; the rest get -1e9.
 
@@ -104,15 +100,30 @@ def _masked_loss(model, raw_scores, batch, loss: LossSpec, negatives: bool):
         neg_pool, neg_k = (loss.neg_pool, loss.neg_k) if negatives else (None, 0)
         selected_scores = mask_to_candidates(selected_scores, sample_candidates, gold_targets, loss.candidate_index,
                                              neg_pool=neg_pool, neg_k=neg_k)
-    return _compute_loss(model, selected_scores, gold_targets)
+    return F.cross_entropy(selected_scores * model.logit_scale, gold_targets)
+
+
+def _uses_batch_norm(model) -> bool:
+    return any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in model.modules())
+
+
+_warned_single_row = False
 
 
 def run_epoch(model, loader, optimizer, device, loss: LossSpec):
+    global _warned_single_row
     model.train()
     total_loss = 0.0
     total_steps = 0
+    batch_norm = _uses_batch_norm(model)
 
     for batch in tqdm(loader, desc="Train", leave=False):
+        if batch_norm and len(batch["labels"]) == 1:
+            # BatchNorm cannot normalise a single row in training mode (only a last batch can be this small)
+            if not _warned_single_row:
+                print("WARNING: skipping a 1-row training batch (BatchNorm needs >= 2 rows); reported once")
+                _warned_single_row = True
+            continue
         batch = move_batch_to_device(batch, device)
         batch_loss = _masked_loss(model, model(batch), batch, loss, negatives=True)
         if batch_loss is None:
@@ -149,25 +160,3 @@ def run_validation_loss(model, loader, device, loss: LossSpec):
     if total_steps == 0:
         return float("inf")
     return total_loss / total_steps
-
-
-def is_improved(current_score, best_score):
-    """Monitor scores are oriented so that higher is better (resolve_monitor_value)."""
-    return best_score is None or current_score > best_score
-
-
-def resolve_monitor_value(monitor, eval_scores, eval_loss):
-    """(score, name) of the monitored quantity, oriented so that higher is better: eval F1, or minus the eval
-    loss. With monitor "eval_f1" and no eval F1 (scorer missing or failed) it falls back to minus the eval loss,
-    with a warning."""
-    if monitor == "eval_f1":
-        value = (eval_scores or {}).get("ALL", {}).get("f1")
-        if value is not None:
-            return float(value), "eval_f1"
-        print("WARNING: no eval F1 this epoch (scorer missing or failed): early stopping falls back to the eval loss")
-        return -float(eval_loss), "-eval_loss_fallback"
-
-    if monitor == "eval_loss":
-        return -float(eval_loss), "-eval_loss"
-
-    raise ValueError("early_stopping.monitor must be one of: eval_f1, eval_loss")

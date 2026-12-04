@@ -26,6 +26,9 @@ class ConceptTable:
 def _in_table_order(z, key: str, concept_id_to_index: dict, num_concepts: int) -> tuple[torch.Tensor, int]:
     """z[key] (per concept_ids entry) in concept-table row order, zero for concepts not in z; and how many rows
     got a value."""
+    missing = [k for k in ("concept_ids", key) if k not in z.files]
+    if missing:
+        raise ValueError(f"npz without {missing} (has {z.files})")
     values = np.asarray(z[key])
     table = torch.zeros((num_concepts, *values.shape[1:]))
     rows, src = [], []
@@ -38,10 +41,12 @@ def _in_table_order(z, key: str, concept_id_to_index: dict, num_concepts: int) -
     return table, len(rows)
 
 
-def load_gloss_table(path: Path, concept_id_to_index: dict, num_concepts: int, z=None) -> torch.Tensor:
+def _load_gloss_table(path: Path, concept_id_to_index: dict, num_concepts: int, z=None) -> torch.Tensor:
     """npz (concept_ids, embeddings) in concept-table row order; rows of concepts not in the file stay zero.
     `z`: the npz already loaded from `path`."""
     table, n = _in_table_order(np.load(path) if z is None else z, "embeddings", concept_id_to_index, num_concepts)
+    if n == 0 or not table.abs().sum(dim=1).gt(0).any():
+        raise ValueError(f"{path}: no concept of the table has a (non-zero) vector; wrong entity_to_id or file?")
     print(f"{path}: {n}/{num_concepts} concepts have a vector")
     return table
 
@@ -56,7 +61,7 @@ def _baseline_table(config: ConceptConfig, shape, kge_norm: float, concept_id_to
         return t * (kge_norm / t.norm(dim=1, keepdim=True))
     if config.table_source == "text":
         # unit-norm gloss vectors (as the old *_norm.npz files), then PCA to the KGE width
-        G = torch.nn.functional.normalize(load_gloss_table(config.table_text, concept_id_to_index, n), dim=1)
+        G = torch.nn.functional.normalize(_load_gloss_table(config.table_text, concept_id_to_index, n), dim=1)
         missing = G.abs().sum(dim=1) == 0
         mu = G[~missing].mean(dim=0)
         _, _, V = torch.pca_lowrank(G[~missing], q=d, center=True)
@@ -85,7 +90,7 @@ def build_concept_table(
     z = np.load(usage_config.centroids)
     if "counts" not in z.files:
         raise ValueError(f"{usage_config.centroids} has no 'counts': not a usage-centroid file (data_build/build_wsd.py centroids)")
-    centroids = load_gloss_table(usage_config.centroids, concept_id_to_index, num_concepts, z=z)
+    centroids = _load_gloss_table(usage_config.centroids, concept_id_to_index, num_concepts, z=z)
     counts, _ = _in_table_order(z, "counts", concept_id_to_index, num_concepts)
     print(f"Usage: prior={usage_config.prior} loo={usage_config.loo} hide={usage_config.hide_prob}; "
           f"{int((counts > 0).sum())} senses with usage")

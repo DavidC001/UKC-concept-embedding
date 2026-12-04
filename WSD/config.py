@@ -276,9 +276,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
     # === Early stopping ===
     _flag(parser, "early-stopping", stopping.enabled)
     parser.add_argument("--early-stopping-patience", type=int, default=stopping.patience)
-    parser.add_argument("--early-stopping-monitor", choices=["eval_f1", "eval_loss"], default=stopping.monitor)
-    parser.add_argument("--early-stopping-mode", choices=["max", "min"], default=None,
-                        help="deprecated: implied by the monitor (eval_f1: max, eval_loss: min); a contradicting value is an error")
+    parser.add_argument("--early-stopping-monitor", choices=["eval_f1", "eval_loss"], default=stopping.monitor,
+                        help="eval_f1 is maximised, eval_loss minimised")
 
     # === Stage 2 ===
     parser.add_argument("--stage2-epochs", type=int, default=stage2.epochs)
@@ -299,10 +298,6 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
         parser.error("--structured-logits-max-incoming must be >= 1")
     if len(set(args.structured_logits_relations)) != len(args.structured_logits_relations):
         parser.error("--structured-logits-relations: a relation is listed twice (its propagation would be doubled)")
-    implied_mode = {"eval_f1": "max", "eval_loss": "min"}[args.early_stopping_monitor]
-    if args.early_stopping_mode not in (None, implied_mode):
-        parser.error(f"--early-stopping-mode {args.early_stopping_mode} contradicts --early-stopping-monitor "
-                     f"{args.early_stopping_monitor} ({implied_mode})")
     if args.device.startswith("cuda"):
         import torch
         if not torch.cuda.is_available():
