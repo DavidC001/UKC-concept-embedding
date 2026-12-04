@@ -27,7 +27,12 @@ def estimate_single_dir_from_embeddings(category_embeddings: torch.Tensor):
     cov = ledoit_wolf(category_embeddings.cpu().numpy())
     cov = torch.tensor(cov[0], device=category_embeddings.device, dtype=category_embeddings.dtype)
 
-    pseudo_inv = torch.linalg.pinv(cov)
+    try:
+        pseudo_inv = torch.linalg.pinv(cov)
+    except torch.linalg.LinAlgError:
+        # the float32 SVD can fail to converge on small-scale covariances (a barely trained rank-256 model,
+        # 2026-11-30); float64 converges, but costs ~2x, so it is only the fallback
+        pseudo_inv = torch.linalg.pinv(cov.double()).to(cov.dtype)
     lda_dir = pseudo_inv @ category_mean
     lda_dir = lda_dir / torch.norm(lda_dir)
     lda_dir = (category_mean @ lda_dir) * lda_dir
