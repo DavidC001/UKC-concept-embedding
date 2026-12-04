@@ -47,8 +47,6 @@ Usage:
       # (UKC with keep 0 is the legacy UKC_RANDOM)
 Existing folders are not overwritten unless --force.
 """
-from __future__ import annotations
-
 import argparse
 import pickle
 import shutil

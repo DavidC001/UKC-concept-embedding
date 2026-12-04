@@ -12,13 +12,15 @@ data/
     wsd/            train/eval/test corpora, *-gold-standard/, *.complete.data.json, train_candidates.json
   graph/<NAME>/     KGE datasets (this file); benchmarks/ (FB15K, FB237, WN, WN18RR, YAGO3-10);
                     legacy/ (UKC_lex, UKC_fake, UKC_old, UKC_RANDOM_OLD; not rebuilt)
+  geometry/<NAME>/  precomputed graph-only inputs of geometry/run.py (below)
   KGEmodels/
     <pipe>/<Model>/ model.pt, entity_to_id.pickle (compact checkpoints), embedding/ (training log,
                     summary.json, full checkpoint); written by kge_runs/jobs/embed.sh
     legacy/         older single checkpoints (RotE = the AttH-100 used by early steering/WSD runs, ...)
   map_emb/
-    sentences/      WSD target-word embeddings (sentence_embeddings_<encoder>.npz)
-    glosses/        concept-gloss embeddings (<encoder>_{raw,norm}.npz), linked into each mapping run
+    sentences/      WSD target-word embeddings (sentence_embeddings_<encoder>_<features>.npz)
+    senses/         WSD usage centroids (usage_semcor_<encoder>_<features>.npz); EWISER's sense vectors
+    glosses/        concept-gloss embeddings (<encoder>_raw.npz), linked into each mapping run
   attic/            backups and stale files (dataset/*.bak.*, the 37k entity_to_id.pickle, ...)
 ```
 
@@ -87,19 +89,61 @@ Their `concept_relations.csv` is the scrambled graph; evaluate against the base 
 | `raw/lexical_relations.tsv` | raw UKC export including the lexical relations (copied from the old `UKC_lex/train.tsv`) |
 | `concepts.csv`, `concept_pos.csv` | labels and parts of speech |
 
-## Using a dataset in `kge_runs/`
+# Precomputed geometry files (`data/geometry`)
+
+`geometry/run.py` does not compute the parts that depend only on the graph; build them once per graph:
+
+```bash
+python data_build/build_geom.py --dataset UKC_lex_noroot_canon          # category sizes 10 and 25, IS_A
+python data_build/build_geom.py --all                                   # every folder of data/graph
+python data_build/build_geom.py --dataset UKC --min-category-size 10 --relation-type 20 --inverse
+```
+
+`data/geometry/<NAME>/rel<R>[_inverse]_min<N>.npz` holds the concepts of every category (nodes of relation `R`
+with at least `N` concepts in their subtree) and the vicinity matrix between categories: undirected hop
+distances inside the subgraph they induce (the heatmap plots `1 / (1 + hops)`). The code is in
+`data_build/geom_utils/`. Each file records the hash of the graph's `concept_relations.csv`; if the file is
+missing or the graph was rebuilt, `geometry/run.py` stops and prints the command to run.
+
+# WSD inputs (`data/sources/wsd`, `data/map_emb/{sentences,senses}`)
+
+The train/eval/test TSVs (`data/sources/wsd/{train,eval,test}`: SemCor, the dev set semeval2007 and the
+concatenated test sets, with UKC concept ids) are source data and are not rebuilt here. Everything WSD derives
+from them is built by one script (code in `data_build/wsd_utils/`):
+
+```bash
+python data_build/build_wsd.py all            # the three below with the final features (GPU for the embeddings)
+python data_build/build_wsd.py candidates --check data/sources/wsd/test
+python data_build/build_wsd.py embeddings --model bert-large-cased        # or kge_runs/jobs/wsd_embed.sh via sbatch
+python data_build/build_wsd.py centroids  --embeddings data/map_emb/sentences/sentence_embeddings_bert-large-cased_last4mean.npz
+```
+
+| output | content | read by |
+|---|---|---|
+| `sources/wsd/train_candidates.json` | candidate concept ids of each training row: lemma + POS → WordNet 3.0 synsets (nltk) → UKC (`sources/wn_map`, `wsd_utils/wn_map.py`), gold always included. The train TSV lists only the gold; eval/test ship their own lists (agreement with test: 6194/6727 identical) | WSD (`DataConfig.train_candidates`, no flag) |
+| `map_emb/sentences/sentence_embeddings_<enc>_<features>.npz` | `{train,eval,test}_embeddings` (frozen-encoder vector of the target word, L2-normalised) and `{split}_labels` (gold concept id, -100 if none) | WSD `--data-file` |
+| `map_emb/senses/usage_semcor_<enc>_<features>.npz` | `concept_ids`, `embeddings` (raw mean of each sense's training vectors), `counts`; senses unseen in training have no row | WSD `--usage-centroids` |
+
+**Features.** The final setting, `last4mean` (bert-large-cased), is the mean of the last four hidden layers and the
+mean over the target word's subwords; a target truncated away by `--max-length 128` falls back to CLS (WSD skips
+it). The embeddings and the centroids must share it, and so must WSD's LoRA encoder, which imports `LAYERS` from
+`wsd_utils/encode.py`. Other settings are named by their tag (`--layers -1 --subword-pool last` →
+`last1last`); the older xlm-roberta file used that setting under its old name (pass `--out`). Existing outputs are
+kept unless `--force`.
+
+# Using a dataset in `kge_runs/`
 
 Every launcher and job needs `DATASET` (a folder name of `data/graph`); there is no default, so a run can
 never train on one graph and evaluate on another:
 
 ```bash
-DATASET=UKC_lex_noroot_canon bash kge_runs/launch/pipeline_array.sh ...
+DATASET=UKC_lex_noroot_canon bash kge_runs/launch/pipeline.sh <pipeline>
 ```
 
 `require_dataset` (in `kge_runs/common.sh`) checks the folder and sets
 `REL_CSV=data/graph/$DATASET/concept_relations.csv`; an inherited `REL_CSV` is ignored. To evaluate a model
 against another graph (a scrambled control against its true base) set `EVAL_DATASET=<folder>`.
-`ukc_embedding/run.py --dataset NAME` reads `$DATA_PATH/NAME` with `DATA_PATH=data/graph` (`set_env.sh`), so a
+`ukc_embedding/run.py --dataset NAME` reads `$DATA_PATH/NAME` with `DATA_PATH=data/graph` (`activate_env` in `kge_runs/common.sh`), so a
 benchmark is `--dataset benchmarks/WN18RR`.
 
 Checkpoints: `model_dir <results dir>` (common.sh) and `model_store()` (`kge_runs/kge_paths.py`) map
